@@ -11,7 +11,7 @@ from rich.table import Table
 console = Console()
 
 def display_tracks_simple(tracks, title="Tracks"):
-    """Display tracks in a simple format"""
+    """Display tracks in a simple format """
     console.print(f"\n[bold cyan]{title}[/bold cyan]")
     for idx, track in enumerate(tracks, 1):
         artists = ', '.join([artist['name'] for artist in track.get('artists', [])])
