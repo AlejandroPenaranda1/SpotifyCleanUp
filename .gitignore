@@ -49,3 +49,7 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Local Python environment and Spotify credentials
+.venv/
+.spotify_tokens.json
