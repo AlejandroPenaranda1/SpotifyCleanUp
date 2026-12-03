@@ -18,8 +18,8 @@ CLIENT_ID=your_spotify_client_id_here
 CLIENT_SECRET=your_spotify_client_secret_here
 
 # Required for personal data access (Authorization Code Flow)
-# Add http://localhost:8888/callback to your Spotify app's Redirect URIs
-REDIRECT_URI=http://localhost:8888/callback
+# Add http://127.0.0.1:8888/callback to your Spotify app's Redirect URIs
+REDIRECT_URI=http://127.0.0.1:8888/callback
 """
     
     env_file = Path(".env")
@@ -72,8 +72,7 @@ def print_setup_instructions():
     print("4. Fill in the app details:")
     print("   - App name: 'Spotify API Explorer'")
     print("   - App description: 'Personal Spotify data access'")
-    print("   - Redirect URI: http://localhost:8888/callback")
-    print("   - Website: http://localhost:8888")
+    print("   - Redirect URI: http://127.0.0.1:8888/callback")
     print("5. Click 'Save'")
     print("6. Copy your Client ID and Client Secret")
     
@@ -82,7 +81,7 @@ def print_setup_instructions():
     print("2. Replace the placeholder values with your credentials:")
     print("   CLIENT_ID=your_actual_client_id")
     print("   CLIENT_SECRET=your_actual_client_secret")
-    print("   REDIRECT_URI=http://localhost:8888/callback")
+    print("   REDIRECT_URI=http://127.0.0.1:8888/callback")
     
     print("\n🧪 Step 3: Test the Setup")
     print("1. Test public data access (no login required):")
@@ -96,7 +95,6 @@ def print_setup_instructions():
     print("Public Data (no login required):")
     print("  python cli.py search-artist --name 'Artist Name'")
     print("  python cli.py search-tracks --query 'Song Name'")
-    print("  python cli.py get-recommendations --artist 'Artist Name'")
     
     print("\nPersonal Data (requires login):")
     print("  python cli.py my-profile")

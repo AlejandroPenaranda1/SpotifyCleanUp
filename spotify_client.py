@@ -1,1313 +1,1151 @@
 """
 Enhanced Spotify API Client
 Handles authentication and provides methods for interacting with Spotify Web API
-Supports both Client Credentials Flow (public data) and Authorization Code Flow (personal data)
+Supports both Client Credentials Flow (public data) and Authorization Code Flow
+with PKCE (personal data)
 """
 
 import os
 import base64
+import hashlib
+import html
 import json
+import queue
+import secrets
+import socket
 import time
 import webbrowser
 import threading
-import socket
-from typing import Optional, Dict, List, Any
-from requests import post, get, RequestException
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from pathlib import Path
+from typing import Optional, Dict, List, Any, Tuple
+import requests
+from requests import post, RequestException
 from dotenv import load_dotenv
 from urllib.parse import urlencode, parse_qs, urlparse
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
+from classifier import classify
+
 load_dotenv()
 
+TOKEN_URL = "https://accounts.spotify.com/api/token"
+AUTHORIZE_URL = "https://accounts.spotify.com/authorize"
+
+# Spotify only accepts loopback IP literals for plain-http redirect URIs
+# ("localhost" is rejected since 2025). This must match the dashboard exactly.
+DEFAULT_REDIRECT_URI = "http://127.0.0.1:8888/callback"
+
+TOKEN_PATH = Path.home() / ".config" / "spotify-cleanup" / "tokens.json"
+GENRE_CACHE_PATH = TOKEN_PATH.parent / "artist_genres.json"
+GENRE_CACHE_MAX_AGE_SECONDS = 90 * 24 * 3600  # re-check an artist's genres after 90 days
+GENRE_FETCH_WORKERS = 2                        # parallel artist lookups (gentle on rate limits)
+
+LOGIN_TIMEOUT_SECONDS = 300
+
+API_BASE = "https://api.spotify.com/v1"
+MAX_RETRIES = 5                  # for 429 / 5xx / network errors
+MAX_RETRY_AFTER_SECONDS = 120    # give up instead of sleeping longer than this
+PAGE_LIMIT = 50                  # max page size for /me/tracks, /me/playlists, ...
+SEARCH_PAGE_LIMIT = 10           # /search max since Feb 2026
+SEARCH_MAX_OFFSET = 1000
+ARTIST_ALBUMS_PAGE_LIMIT = 10    # /artists/{id}/albums max
+PLAYLIST_BATCH_SIZE = 100        # /playlists/{id}/items add/remove max
+LIBRARY_BATCH_SIZE = 40          # /me/library save/remove max
+
+SCOPES = [
+    "user-read-private",
+    "playlist-read-private",
+    "playlist-read-collaborative",
+    "playlist-modify-public",
+    "playlist-modify-private",
+    "user-library-read",
+    "user-library-modify",
+    "user-top-read",
+    "user-read-recently-played",
+]
+
+
+class SpotifyAuthError(Exception):
+    """Raised when logging in to Spotify fails"""
+
+
+class SpotifyAPIError(Exception):
+    """Raised when a Spotify Web API request fails"""
+
+    def __init__(self, status_code: Optional[int], message: str, url: str,
+                 retry_after: Optional[int] = None):
+        self.status_code = status_code
+        self.retry_after = retry_after
+        self.message = message
+        self.url = url
+        path = url.replace(API_BASE, "")
+        prefix = f"Spotify API error {status_code}" if status_code else "Spotify API error"
+        super().__init__(f"{prefix} on {path}: {message}")
+
+
+def _env(name: str, default: Optional[str] = None) -> Optional[str]:
+    """Read an environment variable, ignoring surrounding whitespace"""
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    return value.strip()
+
+
+def _pkce_pair() -> Tuple[str, str]:
+    """Create a PKCE code verifier and its S256 code challenge"""
+    verifier = secrets.token_urlsafe(64)  # 86 chars, within the 43-128 allowed
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    return verifier, challenge
+
+
 class SpotifyCallbackHandler(BaseHTTPRequestHandler):
-    """HTTP request handler for Spotify OAuth callback"""
-    
-    def __init__(self, *args, auth_code_queue=None, **kwargs):
-        self.auth_code_queue = auth_code_queue
-        super().__init__(*args, **kwargs)
-    
+    """HTTP request handler for the Spotify OAuth callback.
+
+    Reads its settings from the server object: callback_path, expected_state
+    and result_queue. Puts ("code", code) or ("error", message) on the queue.
+    """
+
+    def _respond(self, status: int, title: str, color: str, body: str):
+        self.send_response(status)
+        self.send_header("Content-type", "text/html; charset=utf-8")
+        self.end_headers()
+        page = f"""
+            <html>
+            <head><title>{title}</title></head>
+            <body style="font-family: Arial, sans-serif; text-align: center; padding: 50px;">
+                <h1 style="color: {color};">{title}</h1>
+                {body}
+            </body>
+            </html>
+            """
+        self.wfile.write(page.encode("utf-8"))
+
     def do_GET(self):
         """Handle GET request from Spotify OAuth callback"""
-        # Parse the query parameters
         parsed_url = urlparse(self.path)
+
+        # Only the callback path counts; ignore e.g. /favicon.ico
+        if parsed_url.path != self.server.callback_path:
+            self.send_response(404)
+            self.end_headers()
+            return
+
         query_params = parse_qs(parsed_url.query)
-        
-        # Extract the authorization code
-        auth_code = query_params.get('code', [None])[0]
-        error = query_params.get('error', [None])[0]
-        
-        if auth_code:
-            # Send success response
-            self.send_response(200)
-            self.send_header('Content-type', 'text/html')
-            self.end_headers()
-            
-            success_html = """
-            <html>
-            <head><title>Spotify Authentication Success</title></head>
-            <body style="font-family: Arial, sans-serif; text-align: center; padding: 50px;">
-                <h1 style="color: #1DB954;">✅ Authentication Successful!</h1>
-                <p>You can close this window now.</p>
-                <p style="color: #666;">The application will continue automatically.</p>
-            </body>
-            </html>
-            """
-            self.wfile.write(success_html.encode())
-            
-            # Put the auth code in the queue
-            if self.auth_code_queue:
-                self.auth_code_queue.put(auth_code)
+        auth_code = query_params.get("code", [None])[0]
+        error = query_params.get("error", [None])[0]
+        state = query_params.get("state", [None])[0]
+
+        if state != self.server.expected_state:
+            message = "State mismatch: this response did not come from the login you started"
+        elif auth_code:
+            self._respond(
+                200, "✅ Authentication Successful!", "#1DB954",
+                "<p>You can close this window now.</p>"
+                '<p style="color: #666;">The application will continue automatically.</p>',
+            )
+            self.server.result_queue.put(("code", auth_code))
+            return
         else:
-            # Send error response
-            self.send_response(400)
-            self.send_header('Content-type', 'text/html')
-            self.end_headers()
-            
-            error_html = f"""
-            <html>
-            <head><title>Spotify Authentication Error</title></head>
-            <body style="font-family: Arial, sans-serif; text-align: center; padding: 50px;">
-                <h1 style="color: #FF0000;">❌ Authentication Failed</h1>
-                <p>Error: {error}</p>
-                <p>Please try again.</p>
-            </body>
-            </html>
-            """
-            self.wfile.write(error_html.encode())
-    
+            message = error or "No authorization code received"
+
+        self._respond(
+            400, "❌ Authentication Failed", "#FF0000",
+            f"<p>Error: {html.escape(message)}</p><p>Please try again.</p>",
+        )
+        self.server.result_queue.put(("error", message))
+
     def log_message(self, format, *args):
         """Suppress log messages"""
         pass
 
+
+class _IPv6HTTPServer(HTTPServer):
+    address_family = socket.AF_INET6
+
+
 class SpotifyClient:
     """Enhanced client for interacting with Spotify Web API with user authentication"""
-    
+
     def __init__(self, use_user_auth: bool = False):
-        self.client_id = os.getenv("CLIENT_ID")
-        self.client_secret = os.getenv("CLIENT_SECRET")
-        self.redirect_uri = os.getenv("REDIRECT_URI", "http://localhost:8888/callback")
+        self.client_id = _env("CLIENT_ID")
+        self.client_secret = _env("CLIENT_SECRET")
+        self.redirect_uri = _env("REDIRECT_URI", DEFAULT_REDIRECT_URI)
         self.access_token = None
         self.refresh_token = None
         self.token_expires_at = 0
         self.use_user_auth = use_user_auth
-        
-        if not self.client_id or not self.client_secret:
-            raise ValueError("CLIENT_ID and CLIENT_SECRET must be set in .env file")
-    
+        self.session = requests.Session()
+        self._token_lock = threading.RLock()  # artist lookups run in parallel
+        self._artist_genre_cache: Optional[Dict[str, Dict[str, Any]]] = None
+        self._genre_blocked_until = 0.0
+        self._own_playlists: Optional[Dict[str, Dict[str, Any]]] = None
+
+        if not self.client_id:
+            raise ValueError("CLIENT_ID must be set in .env file")
+        # The user login uses PKCE and needs no secret; public-data mode does.
+        if not use_user_auth and not self.client_secret:
+            raise ValueError("CLIENT_SECRET must be set in .env file")
+
     def _get_client_credentials_token(self) -> str:
         """Get access token using client credentials flow (for public data)"""
         if self.access_token and time.time() < self.token_expires_at:
             return self.access_token
-            
-        auth_string = f"{self.client_id}:{self.client_secret}"
-        auth_bytes = auth_string.encode("utf-8")
-        auth_base64 = str(base64.b64encode(auth_bytes), "utf-8")
 
-        url = "https://accounts.spotify.com/api/token"
+        auth_string = f"{self.client_id}:{self.client_secret}"
+        auth_base64 = base64.b64encode(auth_string.encode("utf-8")).decode("utf-8")
+
         headers = {
             "Authorization": f"Basic {auth_base64}",
             "Content-Type": "application/x-www-form-urlencoded"
         }
         data = {"grant_type": "client_credentials"}
-        
+
         try:
-            result = post(url, headers=headers, data=data)
+            result = post(TOKEN_URL, headers=headers, data=data)
             result.raise_for_status()
-            json_result = json.loads(result.content)
-            
+            json_result = result.json()
+
             self.access_token = json_result["access_token"]
             self.token_expires_at = time.time() + json_result["expires_in"] - 60
-            
+
             return self.access_token
         except RequestException as e:
             raise Exception(f"Failed to get access token: {e}")
-    
+
     def _get_user_auth_token(self) -> str:
         """Get access token using authorization code flow (for personal data)"""
         if self.access_token and time.time() < self.token_expires_at:
             return self.access_token
-        
+
         # If we have a refresh token, try to refresh
         if self.refresh_token:
             return self._refresh_access_token()
-        
+
         # Otherwise, we need to authenticate the user
         return self._authenticate_user()
-    
-    def _start_callback_server(self):
-        """Start a local server to handle the OAuth callback"""
-        import queue
-        
-        # Create a queue to pass the auth code between threads
-        auth_code_queue = queue.Queue()
-        
-        # Find an available port
-        port = 8888
-        while True:
-            try:
-                server = HTTPServer(('localhost', port), 
-                                 lambda *args, **kwargs: SpotifyCallbackHandler(*args, auth_code_queue=auth_code_queue, **kwargs))
-                break
-            except OSError:
-                port += 1
-                if port > 8890:  # Try a few ports
-                    raise Exception("No available ports for callback server")
-        
-        # Start server in a separate thread
+
+    def ensure_logged_in(self):
+        """Log in now (opening the browser if needed) so it doesn't happen mid-command"""
+        if self.use_user_auth:
+            self._get_token()
+
+    def _parse_redirect_uri(self) -> Tuple[str, int, str]:
+        """Validate REDIRECT_URI and return (host, port, path)"""
+        parsed = urlparse(self.redirect_uri)
+        host = parsed.hostname or ""
+        fix_hint = (
+            f"Set REDIRECT_URI={DEFAULT_REDIRECT_URI} in .env and register the exact "
+            "same URI in your app's settings on https://developer.spotify.com/dashboard"
+        )
+
+        if host == "localhost":
+            raise SpotifyAuthError(
+                f"REDIRECT_URI is '{self.redirect_uri}', but Spotify no longer accepts "
+                f"'localhost'. {fix_hint}"
+            )
+        if parsed.scheme != "http" or host not in ("127.0.0.1", "::1") or not parsed.port:
+            raise SpotifyAuthError(
+                f"REDIRECT_URI '{self.redirect_uri}' must be a loopback address with a "
+                f"port, like {DEFAULT_REDIRECT_URI}. {fix_hint}"
+            )
+        return host, parsed.port, parsed.path or "/"
+
+    def _start_callback_server(self, expected_state: str):
+        """Start a local server on REDIRECT_URI to receive the OAuth callback"""
+        host, port, path = self._parse_redirect_uri()
+        server_class = _IPv6HTTPServer if ":" in host else HTTPServer
+
+        try:
+            server = server_class((host, port), SpotifyCallbackHandler)
+        except OSError as e:
+            raise SpotifyAuthError(
+                f"Can't listen on {host}:{port} for the Spotify login ({e}). Close "
+                "whatever is using that port, or choose another port and update "
+                "REDIRECT_URI both in .env and in the Spotify dashboard."
+            )
+
+        server.callback_path = path
+        server.expected_state = expected_state
+        server.result_queue = queue.Queue()
+
         server_thread = threading.Thread(target=server.serve_forever, daemon=True)
         server_thread.start()
-        
-        return server, auth_code_queue, port
-    
+
+        return server
+
     def _authenticate_user(self) -> str:
-        """Authenticate user and get access token"""
-        # Start callback server
-        server, auth_code_queue, port = self._start_callback_server()
-        
-        # Update redirect URI to use the actual port
-        redirect_uri = f"http://localhost:{port}/callback"
-        
-        # Step 1: Generate authorization URL
-        auth_url = "https://accounts.spotify.com/authorize"
+        """Log the user in through the browser (Authorization Code with PKCE)"""
+        state = secrets.token_urlsafe(16)
+        code_verifier, code_challenge = _pkce_pair()
+
+        server = self._start_callback_server(state)
+
         params = {
             "client_id": self.client_id,
             "response_type": "code",
-            "redirect_uri": redirect_uri,
-            "scope": " ".join([
-                "user-read-private",
-                "user-read-email",
-                "playlist-read-private",
-                "playlist-read-collaborative",
-                "playlist-modify-public",
-                "playlist-modify-private",
-                "user-library-read",
-                "user-library-modify",
-                "user-top-read",
-                "user-read-recently-played"
-            ])
+            "redirect_uri": self.redirect_uri,
+            "scope": " ".join(SCOPES),
+            "state": state,
+            "code_challenge_method": "S256",
+            "code_challenge": code_challenge,
         }
-        
-        auth_url_with_params = f"{auth_url}?{urlencode(params)}"
-        
-        print(f"\n🔐 Please authenticate with Spotify...")
-        print(f"Opening browser to: {auth_url_with_params}")
-        print("After authorization, you'll be redirected back automatically.")
-        print("Please complete the authentication in your browser.\n")
-        
-        # Open browser for user authentication
+        auth_url_with_params = f"{AUTHORIZE_URL}?{urlencode(params)}"
+
+        print("\n🔐 Please log in to Spotify in your browser...")
+        print("If the browser didn't open, paste this URL into it:")
+        print(f"{auth_url_with_params}\n")
+
         webbrowser.open(auth_url_with_params)
-        
-        # Wait for the authorization code (with timeout)
+
         try:
-            auth_code = auth_code_queue.get(timeout=300)  # 5 minute timeout
-            print("✅ Authentication successful! Processing...")
+            kind, value = server.result_queue.get(timeout=LOGIN_TIMEOUT_SECONDS)
         except queue.Empty:
-            server.shutdown()
-            raise Exception("Authentication timeout. Please try again.")
+            raise SpotifyAuthError("Login timed out after 5 minutes. Please try again.")
         finally:
             server.shutdown()
-        
-        # Step 2: Exchange authorization code for access token
-        return self._exchange_code_for_token(auth_code, redirect_uri)
-    
-    def _exchange_code_for_token(self, auth_code: str, redirect_uri: str = None) -> str:
+            server.server_close()
+
+        if kind == "error":
+            raise SpotifyAuthError(f"Spotify login failed: {value}")
+
+        print("✅ Authentication successful! Processing...")
+        return self._exchange_code_for_token(value, code_verifier)
+
+    def _request_user_token(self, data: Dict[str, str]) -> Dict[str, Any]:
+        """POST to the token endpoint; raise SpotifyAuthError with Spotify's message"""
+        try:
+            result = post(
+                TOKEN_URL,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                data=data,
+            )
+        except RequestException as e:
+            raise SpotifyAuthError(f"Could not reach Spotify: {e}")
+
+        if result.status_code != 200:
+            try:
+                body = result.json()
+                detail = body.get("error_description") or body.get("error") or result.text
+            except ValueError:
+                body, detail = {}, result.text
+            error = SpotifyAuthError(f"Spotify token request failed ({result.status_code}): {detail}")
+            error.status_code = result.status_code
+            error.error_code = body.get("error") if isinstance(body, dict) else None
+            raise error
+
+        return result.json()
+
+    def _exchange_code_for_token(self, auth_code: str, code_verifier: str) -> str:
         """Exchange authorization code for access token"""
-        url = "https://accounts.spotify.com/api/token"
-        headers = {
-            "Content-Type": "application/x-www-form-urlencoded"
-        }
-        
-        # Use the redirect URI from the auth flow if provided
-        if redirect_uri is None:
-            redirect_uri = self.redirect_uri
-            
-        data = {
+        json_result = self._request_user_token({
             "grant_type": "authorization_code",
             "code": auth_code,
-            "redirect_uri": redirect_uri,
+            "redirect_uri": self.redirect_uri,
             "client_id": self.client_id,
-            "client_secret": self.client_secret
-        }
-        
-        try:
-            result = post(url, headers=headers, data=data)
-            result.raise_for_status()
-            json_result = json.loads(result.content)
-            
-            self.access_token = json_result["access_token"]
-            self.refresh_token = json_result.get("refresh_token")
-            self.token_expires_at = time.time() + json_result["expires_in"] - 60
-            
-            # Save tokens to file for future use
-            self._save_tokens()
-            
-            return self.access_token
-        except RequestException as e:
-            raise Exception(f"Failed to exchange code for token: {e}")
-    
+            "code_verifier": code_verifier,
+        })
+
+        self.access_token = json_result["access_token"]
+        self.refresh_token = json_result.get("refresh_token")
+        self.token_expires_at = time.time() + json_result["expires_in"] - 60
+        self._save_tokens()
+
+        return self.access_token
+
     def _refresh_access_token(self) -> str:
-        """Refresh access token using refresh token"""
-        url = "https://accounts.spotify.com/api/token"
-        headers = {
-            "Content-Type": "application/x-www-form-urlencoded"
-        }
-        data = {
-            "grant_type": "refresh_token",
-            "refresh_token": self.refresh_token,
-            "client_id": self.client_id,
-            "client_secret": self.client_secret
-        }
-        
+        """Refresh access token; fall back to a new browser login if Spotify refuses"""
         try:
-            result = post(url, headers=headers, data=data)
-            result.raise_for_status()
-            json_result = json.loads(result.content)
-            
-            self.access_token = json_result["access_token"]
-            self.token_expires_at = time.time() + json_result["expires_in"] - 60
-            
-            # Save tokens to file
-            self._save_tokens()
-            
-            return self.access_token
-        except RequestException as e:
-            raise Exception(f"Failed to refresh access token: {e}")
-    
-    def _save_tokens(self):
-        """Save tokens to file for future use"""
-        if self.refresh_token:
-            tokens = {
-                "access_token": self.access_token,
+            json_result = self._request_user_token({
+                "grant_type": "refresh_token",
                 "refresh_token": self.refresh_token,
-                "expires_at": self.token_expires_at
-            }
-            with open(".spotify_tokens.json", "w") as f:
-                json.dump(tokens, f)
-    
+                "client_id": self.client_id,
+            })
+        except SpotifyAuthError as e:
+            if getattr(e, "status_code", None) in (400, 401):
+                # Revoked or invalid refresh token: forget it and log in again
+                print("🔄 Saved Spotify login is no longer valid, logging in again...")
+                self._clear_tokens()
+                return self._authenticate_user()
+            raise
+
+        self.access_token = json_result["access_token"]
+        # Spotify may rotate the refresh token; keep the new one if given
+        self.refresh_token = json_result.get("refresh_token", self.refresh_token)
+        self.token_expires_at = time.time() + json_result["expires_in"] - 60
+        self._save_tokens()
+
+        return self.access_token
+
+    def _save_tokens(self):
+        """Save tokens to a file only the current user can read"""
+        if not self.refresh_token:
+            return
+        tokens = {
+            "client_id": self.client_id,
+            "access_token": self.access_token,
+            "refresh_token": self.refresh_token,
+            "expires_at": self.token_expires_at,
+        }
+        TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(TOKEN_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(tokens, f)
+        os.chmod(TOKEN_PATH, 0o600)  # in case the file existed with looser permissions
+
     def _load_tokens(self):
-        """Load tokens from file if available"""
+        """Load tokens from file if available and issued for this app"""
         try:
-            with open(".spotify_tokens.json", "r") as f:
+            with open(TOKEN_PATH, "r") as f:
                 tokens = json.load(f)
-                self.access_token = tokens.get("access_token")
-                self.refresh_token = tokens.get("refresh_token")
-                self.token_expires_at = tokens.get("expires_at", 0)
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            return
+
+        if tokens.get("client_id") != self.client_id:
+            return  # tokens belong to a different Spotify app
+
+        self.access_token = tokens.get("access_token")
+        self.refresh_token = tokens.get("refresh_token")
+        self.token_expires_at = tokens.get("expires_at", 0)
+
+    def _clear_tokens(self):
+        """Forget the current tokens and delete the token file"""
+        self.access_token = None
+        self.refresh_token = None
+        self.token_expires_at = 0
+        try:
+            TOKEN_PATH.unlink()
         except FileNotFoundError:
             pass
-    
+
     def _get_token(self) -> str:
         """Get access token based on authentication mode"""
+        with self._token_lock:
+            return self._get_token_unlocked()
+
+    def _get_token_unlocked(self) -> str:
         if self.use_user_auth:
             # Try to load existing tokens first
-            if not self.access_token:
+            if not self.access_token and not self.refresh_token:
                 self._load_tokens()
             return self._get_user_auth_token()
         else:
             return self._get_client_credentials_token()
-    
+
     def _get_auth_header(self) -> Dict[str, str]:
         """Get authorization header with current token"""
         token = self._get_token()
         return {"Authorization": f"Bearer {token}"}
-    
-    def _make_request(self, url: str, params: Optional[Dict] = None, method: str = "GET", data: Optional[Dict] = None) -> Dict[str, Any]:
-        """Make authenticated request to Spotify API"""
-        headers = self._get_auth_header()
-        
+
+    # ------------------------------------------------------------------
+    # HTTP layer
+    # ------------------------------------------------------------------
+    def _invalidate_access_token(self):
+        """Force the next request to refresh (or re-fetch) the access token"""
+        self.token_expires_at = 0
+
+    @staticmethod
+    def _error_message(result) -> str:
+        """Extract Spotify's error message from a failed response"""
         try:
-            if method.upper() == "GET":
-                result = get(url, headers=headers, params=params)
-            elif method.upper() == "POST":
-                result = post(url, headers=headers, params=params, json=data)
-            elif method.upper() == "PUT":
-                from requests import put
-                result = put(url, headers=headers, params=params, json=data)
-            elif method.upper() == "DELETE":
-                from requests import delete
-                result = delete(url, headers=headers, params=params)
-            else:
-                raise ValueError(f"Unsupported HTTP method: {method}")
-            
-            result.raise_for_status()
-            return json.loads(result.content)
-        except RequestException as e:
-            raise Exception(f"API request failed: {e}")
-    
+            body = result.json()
+        except ValueError:
+            return result.text.strip() or result.reason
+        error = body.get("error") if isinstance(body, dict) else None
+        if isinstance(error, dict):
+            return error.get("message") or str(error)
+        if isinstance(body, dict):
+            return body.get("error_description") or str(error or body)
+        return str(body)
+
+    def _make_request(self, url: str, params: Optional[Dict] = None, method: str = "GET",
+                      data: Optional[Dict] = None) -> Dict[str, Any]:
+        """Make an authenticated request to the Spotify API.
+
+        Retries on rate limits (429, honouring Retry-After), server errors (5xx)
+        and network errors; refreshes the token once on 401. Empty responses
+        return {}. Failures raise SpotifyAPIError with Spotify's message.
+        """
+        if not url.startswith("http"):
+            url = API_BASE + url
+        method = method.upper()
+        refreshed = False
+
+        for attempt in range(MAX_RETRIES + 1):
+            headers = self._get_auth_header()
+            try:
+                result = self.session.request(method, url, headers=headers,
+                                              params=params, json=data, timeout=30)
+            except RequestException as e:
+                if attempt < MAX_RETRIES:
+                    time.sleep(2 ** attempt)
+                    continue
+                raise SpotifyAPIError(None, f"Network error: {e}", url)
+
+            status = result.status_code
+
+            if status == 429 and attempt < MAX_RETRIES:
+                try:
+                    wait = int(result.headers.get("Retry-After", "1"))
+                except ValueError:
+                    wait = 1
+                if wait > MAX_RETRY_AFTER_SECONDS:
+                    raise SpotifyAPIError(
+                        429, f"Rate limited by Spotify for {wait} seconds; try again later",
+                        url, retry_after=wait)
+                print(f"⏳ Rate limited by Spotify, waiting {wait}s...")
+                time.sleep(wait + 1)
+                continue
+
+            if status == 401 and not refreshed:
+                refreshed = True
+                self._invalidate_access_token()
+                continue
+
+            if status >= 500 and attempt < MAX_RETRIES:
+                time.sleep(2 ** attempt)
+                continue
+
+            if not result.ok:
+                raise SpotifyAPIError(status, self._error_message(result), url)
+
+            if not result.content or not result.content.strip():
+                return {}
+            try:
+                return result.json()
+            except ValueError:
+                return {}
+
+        raise SpotifyAPIError(None, "Gave up after repeated retries", url)
+
+    def _paginate(self, url: str, params: Optional[Dict] = None,
+                  max_items: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Collect `items` from a paged endpoint by following `next` links"""
+        items: List[Dict[str, Any]] = []
+        next_url: Optional[str] = url
+        next_params = params
+        while next_url:
+            page = self._make_request(next_url, next_params)
+            items.extend(page.get("items") or [])
+            if max_items is not None and len(items) >= max_items:
+                return items[:max_items]
+            next_url = page.get("next")
+            next_params = None  # the `next` URL already carries the query
+        return items
+
+    def _require_user_auth(self):
+        if not self.use_user_auth:
+            raise ValueError("User authentication required for personal data")
+
+    @staticmethod
+    def _playlist_entry_track(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Track inside a playlist entry (`item` since Feb 2026, `track` before)"""
+        return entry.get("item") or entry.get("track")
+
+    @staticmethod
+    def track_uris(tracks: List[Dict[str, Any]]) -> Tuple[List[str], int]:
+        """Spotify URIs for tracks, skipping local files and tracks without an ID.
+
+        Returns (uris, skipped_count).
+        """
+        uris = []
+        skipped = 0
+        for track in tracks:
+            if not track or track.get("is_local") or not track.get("id"):
+                skipped += 1
+                continue
+            uris.append(f"spotify:track:{track['id']}")
+        return uris, skipped
+
+    # ------------------------------------------------------------------
     # Public data methods (work with both auth modes)
-    def search_artist(self, artist_name: str, limit: int = 1) -> Optional[Dict[str, Any]]:
-        """Search for an artist by name"""
-        url = "https://api.spotify.com/v1/search"
-        params = {
-            "q": artist_name,
-            "type": "artist",
-            "limit": limit
-        }
-        
-        result = self._make_request(url, params)
-        artists = result["artists"]["items"]
-        
-        if not artists:
-            return None
-        
-        return artists[0]
-    
-    def get_artist_top_tracks(self, artist_id: str, country: str = "US") -> List[Dict[str, Any]]:
-        """Get top tracks for an artist"""
-        url = f"https://api.spotify.com/v1/artists/{artist_id}/top-tracks"
-        params = {"country": country}
-        
-        result = self._make_request(url, params)
-        return result["tracks"]
-    
-    def get_artist_albums(self, artist_id: str, limit: int = 20) -> List[Dict[str, Any]]:
-        """Get albums for an artist"""
-        url = f"https://api.spotify.com/v1/artists/{artist_id}/albums"
-        params = {
-            "limit": limit,
-            "include_groups": "album,single"
-        }
-        
-        result = self._make_request(url, params)
-        return result["items"]
-    
-    def get_playlist(self, playlist_id: str) -> Dict[str, Any]:
-        """Get playlist details and tracks"""
-        url = f"https://api.spotify.com/v1/playlists/{playlist_id}"
-        return self._make_request(url)
-    
+    # ------------------------------------------------------------------
+    def _search(self, query: str, item_type: str, limit: int) -> List[Dict[str, Any]]:
+        """Search, paging in steps of 10 (Spotify's maximum per request)"""
+        results: List[Dict[str, Any]] = []
+        seen_ids = set()
+        offset = 0
+        while len(results) < limit and offset <= SEARCH_MAX_OFFSET:
+            page_size = SEARCH_PAGE_LIMIT if offset else min(SEARCH_PAGE_LIMIT, limit)
+            response = self._make_request("/search", {
+                "q": query, "type": item_type, "limit": page_size, "offset": offset,
+            })
+            page = response.get(f"{item_type}s", {})
+            items = [item for item in page.get("items", []) if item]
+            # Spotify's pages can overlap; skip results already returned
+            for item in items:
+                if item.get("id") not in seen_ids:
+                    seen_ids.add(item.get("id"))
+                    results.append(item)
+            if len(items) < page_size or not page.get("next"):
+                break
+            offset += page_size
+        return results[:limit]
+
+    def search_artist(self, artist_name: str) -> Optional[Dict[str, Any]]:
+        """Search for an artist by name and return the best match"""
+        artists = self._search(artist_name, "artist", 1)
+        return artists[0] if artists else None
+
     def search_tracks(self, query: str, limit: int = 20) -> List[Dict[str, Any]]:
         """Search for tracks"""
-        url = "https://api.spotify.com/v1/search"
-        params = {
-            "q": query,
-            "type": "track",
-            "limit": limit
-        }
-        
-        result = self._make_request(url, params)
-        return result["tracks"]["items"]
-    
-    def get_track_audio_features(self, track_id: str) -> Dict[str, Any]:
-        """Get audio features for a track"""
-        url = f"https://api.spotify.com/v1/audio-features/{track_id}"
-        return self._make_request(url)
-    
-    def get_recommendations(self, seed_artists: List[str] = None, 
-                          seed_tracks: List[str] = None,
-                          seed_genres: List[str] = None,
-                          limit: int = 20) -> List[Dict[str, Any]]:
-        """Get track recommendations based on seeds"""
-        url = "https://api.spotify.com/v1/recommendations"
-        params = {"limit": limit}
-        
-        if seed_artists:
-            params["seed_artists"] = ",".join(seed_artists[:5])
-        if seed_tracks:
-            params["seed_tracks"] = ",".join(seed_tracks[:5])
-        if seed_genres:
-            params["seed_genres"] = ",".join(seed_genres[:5])
-        
-        result = self._make_request(url, params)
-        return result["tracks"]
-    
-    # Personal data methods (require user authentication)
-    def get_current_user_profile(self) -> Dict[str, Any]:
-        """Get current user's profile"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
-        url = "https://api.spotify.com/v1/me"
-        return self._make_request(url)
-    
-    def get_user_playlists(self, limit: int = 50) -> List[Dict[str, Any]]:
-        """Get current user's playlists"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
-        url = "https://api.spotify.com/v1/me/playlists"
-        params = {"limit": limit}
-        
-        result = self._make_request(url, params)
-        return result["items"]
-    
-    def get_user_saved_tracks(self, limit: int = 50) -> List[Dict[str, Any]]:
-        """Get current user's saved tracks"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
-        url = "https://api.spotify.com/v1/me/tracks"
-        params = {"limit": limit}
-        
-        result = self._make_request(url, params)
-        return [item["track"] for item in result["items"]]
-    
-    def get_user_top_tracks(self, limit: int = 20, time_range: str = "medium_term") -> List[Dict[str, Any]]:
-        """Get current user's top tracks"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
-        url = "https://api.spotify.com/v1/me/top/tracks"
-        params = {
-            "limit": limit,
-            "time_range": time_range  # short_term, medium_term, long_term
-        }
-        
-        result = self._make_request(url, params)
-        return result["items"]
-    
-    def get_user_recently_played(self, limit: int = 50) -> List[Dict[str, Any]]:
-        """Get current user's recently played tracks"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
-        url = "https://api.spotify.com/v1/me/player/recently-played"
-        params = {"limit": limit}
-        
-        result = self._make_request(url, params)
-        return [item["track"] for item in result["items"]]
-    
-    def create_playlist(self, name: str, description: str = "", public: bool = True) -> Dict[str, Any]:
-        """Create a new playlist for the current user"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
-        # First get user ID
-        user_profile = self.get_current_user_profile()
-        user_id = user_profile["id"]
-        
-        url = f"https://api.spotify.com/v1/users/{user_id}/playlists"
-        data = {
-            "name": name,
-            "description": description,
-            "public": public
-        }
-        
-        return self._make_request(url, method="POST", data=data)
-    
-    def add_tracks_to_playlist(self, playlist_id: str, track_uris: List[str]) -> Dict[str, Any]:
-        """Add tracks to a playlist with automatic batching"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
-        if not track_uris:
-            return {"message": "No tracks to add"}
-        
-        # Spotify API limit: 100 tracks per request
-        batch_size = 100
-        total_tracks = len(track_uris)
-        successful_adds = 0
-        
-        print(f"📝 Adding {total_tracks} tracks to playlist in batches of {batch_size}...")
-        
-        for i in range(0, total_tracks, batch_size):
-            batch = track_uris[i:i + batch_size]
-            batch_num = (i // batch_size) + 1
-            total_batches = (total_tracks + batch_size - 1) // batch_size
-            
-            print(f"   📦 Batch {batch_num}/{total_batches}: Adding {len(batch)} tracks...")
-            
-            try:
-                url = f"https://api.spotify.com/v1/playlists/{playlist_id}/tracks"
-                data = {"uris": batch}
-                
-                result = self._make_request(url, method="POST", data=data)
-                successful_adds += len(batch)
-                
-                # Add a small delay between batches to avoid rate limiting
-                if i + batch_size < total_tracks:
-                    import time
-                    time.sleep(0.5)
-                    
-            except Exception as e:
-                print(f"   ❌ Error adding batch {batch_num}: {e}")
-                # Continue with next batch instead of failing completely
-                continue
-        
-        print(f"✅ Successfully added {successful_adds}/{total_tracks} tracks to playlist")
-        
-        return {
-            "message": f"Added {successful_adds}/{total_tracks} tracks",
-            "successful_adds": successful_adds,
-            "total_tracks": total_tracks
-        }
-    
-    def add_tracks_to_existing_playlist(self, playlist_id: str, track_uris: List[str]) -> Dict[str, Any]:
-        """Add tracks to an existing playlist with automatic batching"""
-        return self.add_tracks_to_playlist(playlist_id, track_uris)
-    
-    def remove_tracks_from_playlist(self, playlist_id: str, track_uris: List[str]) -> Dict[str, Any]:
-        """Remove tracks from a playlist with automatic batching"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
-        if not track_uris:
-            return {"message": "No tracks to remove"}
-        
-        # Spotify API limit: 100 tracks per request
-        batch_size = 100
-        total_tracks = len(track_uris)
-        successful_removals = 0
-        
-        print(f"🗑️ Removing {total_tracks} tracks from playlist in batches of {batch_size}...")
-        
-        for i in range(0, total_tracks, batch_size):
-            batch = track_uris[i:i + batch_size]
-            batch_num = (i // batch_size) + 1
-            total_batches = (total_tracks + batch_size - 1) // batch_size
-            
-            print(f"   📦 Batch {batch_num}/{total_batches}: Removing {len(batch)} tracks...")
-            
-            try:
-                url = f"https://api.spotify.com/v1/playlists/{playlist_id}/tracks"
-                data = {"tracks": [{"uri": uri} for uri in batch]}
-                
-                result = self._make_request(url, method="DELETE", data=data)
-                successful_removals += len(batch)
-                
-                # Add a small delay between batches to avoid rate limiting
-                if i + batch_size < total_tracks:
-                    import time
-                    time.sleep(0.5)
-                    
-            except Exception as e:
-                print(f"   ❌ Error removing batch {batch_num}: {e}")
-                # Continue with next batch instead of failing completely
-                continue
-        
-        print(f"✅ Successfully removed {successful_removals}/{total_tracks} tracks from playlist")
-        
-        return {
-            "message": f"Removed {successful_removals}/{total_tracks} tracks",
-            "successful_removals": successful_removals,
-            "total_tracks": total_tracks
-        }
-    
-    def save_track(self, track_id: str) -> Dict[str, Any]:
-        """Save a track to user's library"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
-        url = "https://api.spotify.com/v1/me/tracks"
-        data = {"ids": [track_id]}
-        
-        return self._make_request(url, method="PUT", data=data)
-    
-    def remove_saved_track(self, track_id: str) -> Dict[str, Any]:
-        """Remove a track from user's library"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
-        url = "https://api.spotify.com/v1/me/tracks"
-        data = {"ids": [track_id]}
-        
-        return self._make_request(url, method="DELETE", data=data) 
-    
+        return self._search(query, "track", limit)
+
+    def get_artist_albums(self, artist_id: str, limit: int = 20) -> List[Dict[str, Any]]:
+        """Get albums and singles for an artist (paged 10 at a time)"""
+        return self._paginate(f"/artists/{artist_id}/albums",
+                              {"limit": ARTIST_ALBUMS_PAGE_LIMIT, "include_groups": "album,single"},
+                              max_items=limit)
+
+    def get_playlist(self, playlist_id: str) -> Dict[str, Any]:
+        """Get playlist details"""
+        return self._make_request(f"/playlists/{playlist_id}")
+
     def get_track_details(self, track_id: str) -> Dict[str, Any]:
         """Get detailed track information including release date"""
-        url = f"https://api.spotify.com/v1/tracks/{track_id}"
-        return self._make_request(url)
-    
-    def get_multiple_tracks_details(self, track_ids: List[str]) -> List[Dict[str, Any]]:
-        """Get detailed information for multiple tracks"""
-        url = "https://api.spotify.com/v1/tracks"
-        params = {"ids": ",".join(track_ids)}
-        result = self._make_request(url, params)
-        return result["tracks"]
-    
+        return self._make_request(f"/tracks/{track_id}")
+
+    # ------------------------------------------------------------------
+    # Personal data methods (require user authentication)
+    # ------------------------------------------------------------------
+    def get_current_user_profile(self) -> Dict[str, Any]:
+        """Get current user's profile"""
+        self._require_user_auth()
+        return self._make_request("/me")
+
+    def get_user_playlists(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Get the current user's playlists (all of them unless limit is given)"""
+        self._require_user_auth()
+        return self._paginate("/me/playlists", {"limit": PAGE_LIMIT}, max_items=limit)
+
+    def get_playlist_tracks(self, playlist_id: str) -> List[Dict[str, Any]]:
+        """Get all tracks of a playlist you own or collaborate on"""
+        self._require_user_auth()
+        entries = self._paginate(f"/playlists/{playlist_id}/items", {"limit": PAGE_LIMIT})
+        return [t for t in (self._playlist_entry_track(e) for e in entries) if t]
+
+    def get_user_saved_tracks(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """Get the current user's most recently saved tracks"""
+        self._require_user_auth()
+        items = self._paginate("/me/tracks", {"limit": min(limit, PAGE_LIMIT)}, max_items=limit)
+        return [item["track"] for item in items if item.get("track")]
+
     def get_all_user_saved_tracks(self) -> List[Dict[str, Any]]:
-        """Get all user's saved tracks (handles pagination)"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
-        all_tracks = []
-        limit = 50
-        offset = 0
-        
-        while True:
-            url = "https://api.spotify.com/v1/me/tracks"
-            params = {"limit": limit, "offset": offset}
-            
-            result = self._make_request(url, params)
-            tracks = [item["track"] for item in result["items"]]
-            
-            if not tracks:
-                break
-                
-            all_tracks.extend(tracks)
-            offset += limit
-            
-            # If we got fewer tracks than requested, we've reached the end
-            if len(result["items"]) < limit:
-                break
-        
-        return all_tracks
-    
-    def create_playlist_by_year_range(self, name: str, track_uris: List[str], 
-                                     description: str = "", public: bool = False) -> Dict[str, Any]:
-        """Create a playlist with tracks filtered by year range"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
-        # First get user ID
-        user_profile = self.get_current_user_profile()
-        user_id = user_profile["id"]
-        
-        url = f"https://api.spotify.com/v1/users/{user_id}/playlists"
-        data = {
+        """Get all of the user's saved tracks (Liked Songs)"""
+        self._require_user_auth()
+        items = self._paginate("/me/tracks", {"limit": PAGE_LIMIT})
+        return [item["track"] for item in items if item.get("track")]
+
+    def get_user_top_tracks(self, limit: int = 20, time_range: str = "medium_term") -> List[Dict[str, Any]]:
+        """Get current user's top tracks (time_range: short_term, medium_term, long_term)"""
+        self._require_user_auth()
+        return self._paginate("/me/top/tracks",
+                              {"limit": min(limit, PAGE_LIMIT), "time_range": time_range},
+                              max_items=limit)
+
+    def get_user_recently_played(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """Get current user's recently played tracks (max 50)"""
+        self._require_user_auth()
+        result = self._make_request("/me/player/recently-played",
+                                    {"limit": min(limit, PAGE_LIMIT)})
+        return [item["track"] for item in result.get("items", []) if item.get("track")]
+
+    def create_playlist(self, name: str, description: str = "", public: bool = False) -> Dict[str, Any]:
+        """Create a new playlist for the current user (private by default)"""
+        self._require_user_auth()
+        return self._make_request("/me/playlists", method="POST", data={
             "name": name,
             "description": description,
-            "public": public
-        }
-        
-        playlist = self._make_request(url, method="POST", data=data)
-        
-        # Add tracks to the playlist
-        if track_uris:
-            add_result = self.add_tracks_to_playlist(playlist["id"], track_uris)
-            # Update playlist info with track count
-            playlist["tracks_added"] = add_result
-        
-        return playlist
-    
-    def is_classical_music(self, track: Dict[str, Any]) -> bool:
-        """Detect if a track is classical music based on various indicators"""
-        # Check album genres first (most reliable)
-        album = track.get("album", {})
-        if album:
-            # Get album details to check genres
+            "public": public,
+        })
+
+    def _batched_playlist_change(self, playlist_id: str, track_uris: List[str],
+                                 method: str, verb: str) -> Dict[str, Any]:
+        """Add or remove playlist items in batches of 100, reporting failures"""
+        self._require_user_auth()
+        total = len(track_uris)
+        if not total:
+            return {"total": 0, "succeeded": 0, "failed": 0, "errors": []}
+
+        total_batches = (total + PLAYLIST_BATCH_SIZE - 1) // PLAYLIST_BATCH_SIZE
+        succeeded = 0
+        errors = []
+        print(f"📝 {verb} {total} tracks in {total_batches} batch(es)...")
+
+        for batch_num, i in enumerate(range(0, total, PLAYLIST_BATCH_SIZE), 1):
+            batch = track_uris[i:i + PLAYLIST_BATCH_SIZE]
+            if method == "POST":
+                data = {"uris": batch}
+            else:
+                data = {"items": [{"uri": uri} for uri in batch]}
             try:
-                album_id = album.get("id")
-                if album_id:
-                    album_details = self._make_request(f"https://api.spotify.com/v1/albums/{album_id}")
-                    genres = album_details.get("genres", [])
-                    
-                    # Check for classical music genres
-                    classical_indicators = [
-                        "classical", "orchestral", "symphony", "concerto", "sonata",
-                        "opera", "chamber music", "baroque", "romantic", "medieval",
-                        "renaissance", "contemporary classical", "neoclassical"
-                    ]
-                    
-                    for genre in genres:
-                        if any(indicator in genre.lower() for indicator in classical_indicators):
-                            return True
-            except Exception as e:
-                # If genre check fails, continue with other checks
+                self._make_request(f"/playlists/{playlist_id}/items", method=method, data=data)
+                succeeded += len(batch)
+            except SpotifyAPIError as e:
+                errors.append(f"Batch {batch_num}/{total_batches} ({len(batch)} tracks): {e}")
+                print(f"   ❌ Batch {batch_num}/{total_batches} failed: {e}")
+
+        return {"total": total, "succeeded": succeeded, "failed": total - succeeded, "errors": errors}
+
+    def add_tracks_to_playlist(self, playlist_id: str, track_uris: List[str]) -> Dict[str, Any]:
+        """Add tracks to a playlist. Returns total/succeeded/failed/errors."""
+        return self._batched_playlist_change(playlist_id, track_uris, "POST", "Adding")
+
+    def add_tracks_to_existing_playlist(self, playlist_id: str, track_uris: List[str]) -> Dict[str, Any]:
+        """Add tracks to an existing playlist"""
+        return self.add_tracks_to_playlist(playlist_id, track_uris)
+
+    def remove_tracks_from_playlist(self, playlist_id: str, track_uris: List[str]) -> Dict[str, Any]:
+        """Remove tracks from a playlist. Returns total/succeeded/failed/errors."""
+        return self._batched_playlist_change(playlist_id, track_uris, "DELETE", "Removing")
+
+    def _library_change(self, uris: List[str], method: str) -> Dict[str, Any]:
+        """Save to / remove from the library in batches of 40 (Spotify's limit)"""
+        self._require_user_auth()
+        succeeded = 0
+        errors = []
+        for i in range(0, len(uris), LIBRARY_BATCH_SIZE):
+            batch = uris[i:i + LIBRARY_BATCH_SIZE]
+            try:
+                self._make_request("/me/library", {"uris": ",".join(batch)}, method=method)
+                succeeded += len(batch)
+            except SpotifyAPIError as e:
+                errors.append(str(e))
+        return {"total": len(uris), "succeeded": succeeded,
+                "failed": len(uris) - succeeded, "errors": errors}
+
+    def save_tracks(self, track_ids: List[str]) -> Dict[str, Any]:
+        """Save tracks to the user's library (Liked Songs)"""
+        return self._library_change([f"spotify:track:{t}" for t in track_ids], "PUT")
+
+    def remove_saved_tracks(self, track_ids: List[str]) -> Dict[str, Any]:
+        """Remove tracks from the user's library (Liked Songs)"""
+        return self._library_change([f"spotify:track:{t}" for t in track_ids], "DELETE")
+
+    def save_track(self, track_id: str) -> Dict[str, Any]:
+        """Save a track to user's library"""
+        return self.save_tracks([track_id])
+
+    def remove_saved_track(self, track_id: str) -> Dict[str, Any]:
+        """Remove a track from user's library"""
+        return self.remove_saved_tracks([track_id])
+
+    def create_playlist_with_tracks(self, name: str, tracks: List[Dict[str, Any]],
+                                    description: str = "", public: bool = False) -> Dict[str, Any]:
+        """Create a playlist and fill it with tracks.
+
+        Returns {"playlist", "track_count" (added), "skipped" (local/no ID),
+        "failed", "errors"}.
+        """
+        self._require_user_auth()
+        uris, skipped = self.track_uris(tracks)
+        playlist = self.create_playlist(name, description, public)
+        add_result = self.add_tracks_to_playlist(playlist["id"], uris)
+        return {
+            "playlist": playlist,
+            "track_count": add_result["succeeded"],
+            "skipped": skipped,
+            "failed": add_result["failed"],
+            "errors": add_result["errors"],
+        }
+
+    # ------------------------------------------------------------------
+    # Artist genres (cached on disk) and classical classification
+    # ------------------------------------------------------------------
+    def _genre_cache(self) -> Dict[str, Dict[str, Any]]:
+        """Artist ID -> {"g": genres, "t": fetched_at}, loaded once from disk"""
+        if self._artist_genre_cache is None:
+            self._artist_genre_cache = {}
+            self._genre_blocked_until = 0.0
+            try:
+                with open(GENRE_CACHE_PATH, "r") as f:
+                    data = json.load(f)
+                if data.get("version") == 1:
+                    self._artist_genre_cache = data.get("artists", {})
+                    self._genre_blocked_until = data.get("blocked_until", 0.0)
+            except (FileNotFoundError, json.JSONDecodeError, OSError):
                 pass
-        
-        # Check track name for classical indicators (more specific)
-        track_name_lower = track.get("name", "").lower()
-        
-        # More specific classical title indicators that are less likely to appear in other genres
-        classical_title_indicators = [
-            "symphony no.", "concerto no.", "sonata no.", "opus no.", "movement",
-            "adagio", "allegro", "andante", "presto", "largo", "vivace",
-            "etude", "prelude", "fugue", "suite", "variation", "rondo",
-            "minuet", "scherzo", "intermezzo", "capriccio", "impromptu",
-            "nocturne", "ballade", "polonaise", "mazurka", "waltz"
-        ]
-        
-        # Check for classical patterns in track name
-        for indicator in classical_title_indicators:
-            if indicator in track_name_lower:
-                # Additional check for "rondo" - only if it's clearly classical context
-                if indicator == "rondo":
-                    # Check if it's likely classical rondo (e.g., "Rondo alla Turca", "Rondo in C")
-                    classical_rondo_patterns = [
-                        "rondo alla", "rondo in ", "rondo no.", "rondo op.", "rondo bwv"
-                    ]
-                    if not any(pattern in track_name_lower for pattern in classical_rondo_patterns):
-                        continue  # Skip non-classical rondo
-                return True
-        
-        # Check for "No." followed by a number (classical format like "No. 24")
-        import re
-        no_pattern = r'no\.\s*\d+'
-        if re.search(no_pattern, track_name_lower):
-            return True
-        
-        # Check for "opus" but only if it's followed by a number (classical format)
-        if "opus" in track_name_lower or "op." in track_name_lower:
-            # Look for "opus" or "op." followed by a number (e.g., "Opus 27", "Op. 21")
-            opus_pattern = r'(?:opus|op\.)\s+(?:no\.?\s*)?\d+'
-            if re.search(opus_pattern, track_name_lower):
-                return True
-            # If just "opus" without number, it's likely not classical
-            return False
-        
-        # Check for "MS." or "BWV" (Bach catalog numbers)
-        if "ms." in track_name_lower or "bwv" in track_name_lower:
-            return True
-        
-        # Check for specific classical terms
-        classical_terms = [
-            "caprice", "caprices", "concertino", "serenade", "aria", "overture",
-            "intermezzo", "impromptu", "etude", "prelude", "fugue", "suite"
-        ]
-        
-        for term in classical_terms:
-            if term in track_name_lower:
-                # Additional check for "aria" - only if it's clearly classical context
-                if term == "aria":
-                    # Check if it's likely classical aria (e.g., "Aria from La Traviata")
-                    classical_aria_patterns = [
-                        "aria from", "aria in", "aria no.", "aria op.", "aria bwv"
-                    ]
-                    if not any(pattern in track_name_lower for pattern in classical_aria_patterns):
-                        continue  # Skip non-classical aria (like "Ariana")
-                return True
-        
-        # Check artist name for classical indicators (very specific)
-        artists = track.get("artists", [])
-        for artist in artists:
-            artist_name = artist.get("name", "").lower()
-            
-            # Very specific classical artist indicators
-            classical_artist_indicators = [
-                "symphony orchestra", "philharmonic orchestra", "chamber orchestra",
-                "string quartet", "piano trio", "wind quintet", "brass ensemble",
-                "classical academy", "conservatory", "opera house"
-            ]
-            
-            # Check for specific classical ensemble names
-            if any(indicator in artist_name for indicator in classical_artist_indicators):
-                return True
-            
-            # Handle "orchestra" more carefully - exclude rock bands
-            if "orchestra" in artist_name:
-                # Exclude known rock bands and non-classical orchestras
-                non_classical_orchestras = [
-                    "electric light orchestra", "electric orchestra", "rock orchestra",
-                    "jazz orchestra", "big band", "swing orchestra"
-                ]
-                if not any(non_classical in artist_name for non_classical in non_classical_orchestras):
-                    # Check if it's a classical orchestra by looking for classical indicators
-                    classical_orchestra_indicators = [
-                        "symphony", "philharmonic", "chamber", "classical", "opera"
-                    ]
-                    if any(indicator in artist_name for indicator in classical_orchestra_indicators):
-                        return True
-            
-            # Handle "choir" more carefully - exclude gospel, pop choirs
-            if "choir" in artist_name:
-                # Exclude non-classical choirs
-                non_classical_choirs = [
-                    "gospel choir", "house gospel choir", "pop choir", "rock choir",
-                    "jazz choir", "soul choir", "r&b choir", "hip hop choir"
-                ]
-                if not any(non_classical in artist_name for non_classical in non_classical_choirs):
-                    # Check if it's a classical choir
-                    classical_choir_indicators = [
-                        "symphony choir", "philharmonic choir", "orchestra choir",
-                        "classical choir", "opera choir", "chamber choir"
-                    ]
-                    if any(indicator in artist_name for indicator in classical_choir_indicators):
-                        return True
-        
-        # Check album name for classical indicators (more specific)
-        album_name = album.get("name", "").lower()
-        
-        # Check for classical patterns in album name
-        for indicator in classical_title_indicators:
-            if indicator in album_name:
-                # Additional check for "rondo" in album name
-                if indicator == "rondo":
-                    classical_rondo_patterns = [
-                        "rondo alla", "rondo in ", "rondo no.", "rondo op.", "rondo bwv"
-                    ]
-                    if not any(pattern in album_name for pattern in classical_rondo_patterns):
+        return self._artist_genre_cache
+
+    def _save_genre_cache(self):
+        GENRE_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = GENRE_CACHE_PATH.with_suffix(".tmp")
+        with open(tmp, "w") as f:
+            json.dump({"version": 1, "blocked_until": self._genre_blocked_until,
+                       "artists": self._genre_cache()}, f)
+        os.replace(tmp, GENRE_CACHE_PATH)
+
+    def _fetch_artist_genres(self, artist_id: str) -> Tuple[str, List[str]]:
+        try:
+            return artist_id, self._make_request(f"/artists/{artist_id}").get("genres") or []
+        except SpotifyAPIError as e:
+            if e.status_code in (400, 404):  # unknown/removed artist
+                return artist_id, []
+            raise
+
+    def _warn_missing_genres(self, missing_count: int):
+        until = datetime.fromtimestamp(self._genre_blocked_until).strftime("%Y-%m-%d %H:%M")
+        print(f"⚠️  Spotify is limiting artist lookups until {until}. {missing_count} artists "
+              "have no genres yet, so their songs are classified by title rules only. "
+              "Run again after that time to fill them in.")
+
+    def get_artist_genres(self, artist_ids: List[str]) -> Dict[str, List[str]]:
+        """Genres for each artist, fetched once per artist and cached on disk.
+
+        artist_ids should be in priority order (most important first). If
+        Spotify blocks artist lookups for a long time (a daily cap), the
+        remaining artists are left out (unknown) instead of failing.
+        """
+        cache = self._genre_cache()
+        now = time.time()
+        unique_ids = list(dict.fromkeys(a for a in artist_ids if a))
+        missing = [a for a in unique_ids
+                   if a not in cache or now - cache[a].get("t", 0) > GENRE_CACHE_MAX_AGE_SECONDS]
+
+        if missing and self._genre_blocked_until > now:
+            self._warn_missing_genres(len(missing))
+        elif missing:
+            print(f"🎨 Looking up genres for {len(missing)} artists "
+                  f"({len(unique_ids) - len(missing)} already cached)...")
+            self._get_auth_header()  # make sure the token is fresh before going parallel
+            pool = ThreadPoolExecutor(max_workers=GENRE_FETCH_WORKERS)
+            done = 0
+            try:
+                futures = [pool.submit(self._fetch_artist_genres, a) for a in missing]
+                for future in as_completed(futures):
+                    if future.cancelled():
                         continue
-                return True
-        
-        # Check for "opus" in album name but only with numbers
-        if "opus" in album_name or "op." in album_name:
-            import re
-            opus_pattern = r'(?:opus|op\.)\s+(?:no\.?\s*)?\d+'
-            if re.search(opus_pattern, album_name):
-                return True
-            return False
-        
-        return False
-    
-    def analyze_saved_tracks_by_year(self, exclude_classical: bool = True) -> Dict[int, List[Dict[str, Any]]]:
-        """Analyze saved tracks and group them by release year"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
+                    error = future.exception()
+                    if error is not None:
+                        if (isinstance(error, SpotifyAPIError) and error.status_code == 429
+                                and error.retry_after):
+                            # Long block (daily cap): stop asking, keep what we have
+                            self._genre_blocked_until = max(self._genre_blocked_until,
+                                                            time.time() + error.retry_after)
+                            for f in futures:
+                                f.cancel()
+                            continue
+                        raise error
+                    artist_id, genres = future.result()
+                    cache[artist_id] = {"g": genres, "t": now}
+                    done += 1
+                    if done % 250 == 0:
+                        print(f"   {done}/{len(missing)} artists...")
+                        self._save_genre_cache()
+            finally:
+                pool.shutdown(wait=True, cancel_futures=True)
+                self._save_genre_cache()
+
+            still_missing = sum(1 for a in missing if a not in cache)
+            if still_missing:
+                self._warn_missing_genres(still_missing)
+
+        return {a: cache[a]["g"] for a in unique_ids if a in cache}
+
+    def classify_tracks(self, tracks: List[Dict[str, Any]]) -> List[Tuple[Dict[str, Any], bool, List[str]]]:
+        """Classify many tracks at once: [(track, is_classical, reasons)]"""
+        # Look up the most useful artists first (in case Spotify caps lookups):
+        # main artists of many songs, then main artists, then featured artists.
+        main_counts: Dict[str, int] = {}
+        other_counts: Dict[str, int] = {}
+        for t in tracks:
+            for position, artist in enumerate(t.get("artists") or []):
+                if artist.get("id"):
+                    counts = main_counts if position == 0 else other_counts
+                    counts[artist["id"]] = counts.get(artist["id"], 0) + 1
+        artist_ids = sorted(main_counts, key=main_counts.get, reverse=True)
+        artist_ids += [a for a in sorted(other_counts, key=other_counts.get, reverse=True)
+                       if a not in main_counts]
+        genres = self.get_artist_genres(artist_ids)
+        return [(t, *classify(t, genres)) for t in tracks]
+
+    def is_classical_music(self, track: Dict[str, Any]) -> bool:
+        """Detect if a single track is classical music (see classifier.py)"""
+        return self.classify_tracks([track])[0][1]
+
+    def _explain_track(self, track: Dict[str, Any]) -> Dict[str, Any]:
+        """Classification of one track with the genres and reasons behind it"""
+        _, is_classical, reasons = self.classify_tracks([track])[0]
+        genres = self.get_artist_genres([a.get("id") for a in track.get("artists", [])])
+        return {
+            "track_name": track.get("name"),
+            "artist_name": ", ".join(a.get("name", "") for a in track.get("artists", [])),
+            "album_name": (track.get("album") or {}).get("name", ""),
+            "is_classical": is_classical,
+            "reasons": reasons,
+            "artist_genres": {a.get("name", ""): genres.get(a.get("id"), [])
+                              for a in track.get("artists", [])},
+        }
+
+    @staticmethod
+    def _release_year(track: Dict[str, Any]) -> Optional[int]:
+        release_date = (track.get("album") or {}).get("release_date") or ""
+        try:
+            return int(release_date.split("-")[0])
+        except ValueError:
+            return None
+
+    # ------------------------------------------------------------------
+    # Organizing Liked Songs
+    # ------------------------------------------------------------------
+    def analyze_saved_tracks_by_year(self, exclude_classical: bool = True,
+                                     saved_tracks: Optional[List[Dict[str, Any]]] = None
+                                     ) -> Dict[int, List[Dict[str, Any]]]:
+        """Group saved tracks by release year (optionally without classical)"""
+        self._require_user_auth()
+
         print("📊 Analyzing your saved tracks by release year...")
+        if saved_tracks is None:
+            saved_tracks = self.get_all_user_saved_tracks()
+        print(f"Found {len(saved_tracks)} saved tracks")
+
         if exclude_classical:
             print("🎼 Excluding classical music from year-based analysis...")
-        
-        # Get all saved tracks
-        saved_tracks = self.get_all_user_saved_tracks()
-        print(f"Found {len(saved_tracks)} saved tracks")
-        
-        # Group tracks by release year
-        tracks_by_year = {}
-        classical_tracks = []
-        
-        for track in saved_tracks:
-            # Extract release date from album
-            album = track.get("album", {})
-            release_date = album.get("release_date", "")
-            
-            if release_date:
-                # Parse the release date (format: YYYY-MM-DD or YYYY)
-                try:
-                    year = int(release_date.split("-")[0])
-                    
-                    # Check if it's classical music
-                    if exclude_classical and self.is_classical_music(track):
-                        classical_tracks.append(track)
-                        continue
-                    
-                    if year not in tracks_by_year:
-                        tracks_by_year[year] = []
-                    tracks_by_year[year].append(track)
-                except (ValueError, IndexError):
-                    # Skip tracks with invalid release dates
-                    continue
-        
-        if exclude_classical and classical_tracks:
-            print(f"🎼 Excluded {len(classical_tracks)} classical tracks from year-based analysis")
-        
+            classified = self.classify_tracks(saved_tracks)
+        else:
+            classified = [(t, False, []) for t in saved_tracks]
+
+        tracks_by_year: Dict[int, List[Dict[str, Any]]] = {}
+        classical_count = 0
+        for track, is_classical, _ in classified:
+            year = self._release_year(track)
+            if year is None:
+                continue
+            if is_classical:
+                classical_count += 1
+                continue
+            tracks_by_year.setdefault(year, []).append(track)
+
+        if classical_count:
+            print(f"🎼 Excluded {classical_count} classical tracks from year-based analysis")
+
         return tracks_by_year
-    
+
+    def _own_playlists_by_name(self) -> Dict[str, Dict[str, Any]]:
+        """Playlists you own, by name (fetched once per client)"""
+        if self._own_playlists is None:
+            me = self.get_current_user_profile()["id"]
+            self._own_playlists = {}
+            for playlist in self.get_user_playlists():
+                if (playlist.get("owner") or {}).get("id") == me:
+                    self._own_playlists.setdefault(playlist.get("name"), playlist)
+        return self._own_playlists
+
+    def upsert_playlist_with_tracks(self, name: str, tracks: List[Dict[str, Any]],
+                                    description: str = "", public: bool = False) -> Dict[str, Any]:
+        """Create the playlist, or if you already own one with this name, add
+        only the tracks it doesn't have yet. Running it twice adds nothing.
+
+        Returns {"playlist", "created", "track_count" (added), "already_present",
+        "skipped" (local/no ID), "failed", "errors"}.
+        """
+        self._require_user_auth()
+        uris, skipped = self.track_uris(tracks)
+        uris = list(dict.fromkeys(uris))  # no duplicates within the playlist
+
+        playlists = self._own_playlists_by_name()
+        playlist = playlists.get(name)
+        created = playlist is None
+        if created:
+            playlist = self.create_playlist(name, description, public)
+            playlists[name] = playlist
+            existing = set()
+        else:
+            existing = {f"spotify:track:{t['id']}"
+                        for t in self.get_playlist_tracks(playlist["id"]) if t.get("id")}
+
+        new_uris = [uri for uri in uris if uri not in existing]
+        add_result = self.add_tracks_to_playlist(playlist["id"], new_uris)
+        return {
+            "playlist": playlist,
+            "created": created,
+            "track_count": add_result["succeeded"],
+            "already_present": len(uris) - len(new_uris),
+            "skipped": skipped,
+            "failed": add_result["failed"],
+            "errors": add_result["errors"],
+        }
+
+    def _report_playlist(self, label: str, result: Dict[str, Any]):
+        """Print an honest one-line summary of a created/updated playlist"""
+        action = "Created" if result["created"] else "Updated"
+        line = f"{action} playlist '{label}': {result['track_count']} added"
+        if result["already_present"]:
+            line += f", {result['already_present']} already there"
+        problems = []
+        if result["failed"]:
+            problems.append(f"{result['failed']} failed to add")
+        if result["skipped"]:
+            problems.append(f"{result['skipped']} local/unavailable skipped")
+        if problems:
+            print(f"⚠️  {line} ({', '.join(problems)})")
+        else:
+            print(f"✅ {line}")
+
     def create_decade_playlists(self, decade_start: int, decade_end: int = None) -> List[Dict[str, Any]]:
-        """Create playlists for a specific decade from saved tracks"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
+        """Create (or update) one playlist per year of a decade from saved tracks"""
+        self._require_user_auth()
+
         if decade_end is None:
             decade_end = decade_start + 9
-        
+
         print(f"🎵 Creating playlists for {decade_start}s ({decade_start}-{decade_end})...")
-        
-        # Analyze saved tracks by year
         tracks_by_year = self.analyze_saved_tracks_by_year()
-        
-        created_playlists = []
-        
-        # Create playlists for each year in the decade
+
+        results = []
         for year in range(decade_start, decade_end + 1):
-            if year in tracks_by_year:
-                tracks = tracks_by_year[year]
-                track_uris = [f"spotify:track:{track['id']}" for track in tracks]
-                
-                if track_uris:
-                    playlist_name = f"Liked Songs {year}"
-                    description = f"Your liked songs released in {year} ({len(tracks)} tracks)"
-                    
-                    try:
-                        playlist = self.create_playlist_by_year_range(
-                            name=playlist_name,
-                            track_uris=track_uris,
-                            description=description,
-                            public=False
-                        )
-                        
-                        created_playlists.append({
-                            "year": year,
-                            "playlist": playlist,
-                            "track_count": len(tracks)
-                        })
-                        
-                        print(f"✅ Created playlist '{playlist_name}' with {len(tracks)} tracks")
-                        
-                    except Exception as e:
-                        print(f"❌ Failed to create playlist for {year}: {e}")
-        
-        return created_playlists
-    
-    def create_year_range_playlist(self, start_year: int, end_year: int, 
-                                  playlist_name: str = None, exclude_classical: bool = True) -> Dict[str, Any]:
-        """Create a single playlist for a range of years"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
-        if playlist_name is None:
-            playlist_name = f"Liked Songs {start_year}-{end_year}"
-        
+            tracks = tracks_by_year.get(year)
+            if not tracks:
+                continue
+
+            playlist_name = f"Liked Songs {year}"
+            try:
+                result = self.upsert_playlist_with_tracks(
+                    playlist_name, tracks, f"Your liked songs released in {year}")
+            except SpotifyAPIError as e:
+                print(f"❌ Failed to create playlist for {year}: {e}")
+                continue
+
+            result["year"] = year
+            results.append(result)
+            self._report_playlist(playlist_name, result)
+
+        return results
+
+    def create_year_range_playlist(self, start_year: int, end_year: int,
+                                   playlist_name: str = None, exclude_classical: bool = True) -> Dict[str, Any]:
+        """Create (or update) a single playlist for a range of years"""
+        self._require_user_auth()
+
+        if not playlist_name:
+            years = str(start_year) if start_year == end_year else f"{start_year}-{end_year}"
+            playlist_name = f"Liked Songs {years}"
+
         print(f"🎵 Creating playlist for {start_year}-{end_year}...")
-        if exclude_classical:
-            print("🎼 Excluding classical music from playlist...")
-        
-        # Analyze saved tracks by year
         tracks_by_year = self.analyze_saved_tracks_by_year(exclude_classical=exclude_classical)
-        
-        # Collect tracks from the year range
+
         all_tracks = []
         for year in range(start_year, end_year + 1):
-            if year in tracks_by_year:
-                all_tracks.extend(tracks_by_year[year])
-        
+            all_tracks.extend(tracks_by_year.get(year, []))
+
         if not all_tracks:
             raise ValueError(f"No saved tracks found for years {start_year}-{end_year}")
-        
-        track_uris = [f"spotify:track:{track['id']}" for track in all_tracks]
-        description = f"Your liked songs released between {start_year} and {end_year} ({len(all_tracks)} tracks)"
+
+        description = f"Your liked songs released between {start_year} and {end_year}"
         if exclude_classical:
             description += " (classical music excluded)"
-        
-        playlist = self.create_playlist_by_year_range(
-            name=playlist_name,
-            track_uris=track_uris,
-            description=description,
-            public=False
-        )
-        
-        print(f"✅ Created playlist '{playlist_name}' with {len(all_tracks)} tracks")
-        
-        return {
-            "playlist": playlist,
-            "track_count": len(all_tracks),
-            "year_range": f"{start_year}-{end_year}"
-        } 
-    
-    def create_classical_playlist(self, playlist_name: str = "My Classical Collection") -> Dict[str, Any]:
-        """Create a separate playlist for classical music"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
+
+        result = self.upsert_playlist_with_tracks(playlist_name, all_tracks, description)
+        result["year_range"] = f"{start_year}-{end_year}"
+        self._report_playlist(playlist_name, result)
+        return result
+
+    def create_classical_playlist(self, playlist_name: str = None) -> Dict[str, Any]:
+        """Create (or update) a playlist with all classical saved tracks"""
+        self._require_user_auth()
+
+        playlist_name = playlist_name or "My Classical Collection"
         print("🎼 Creating classical music playlist...")
-        
-        # Get all saved tracks
+
         saved_tracks = self.get_all_user_saved_tracks()
         print(f"Found {len(saved_tracks)} saved tracks")
-        
-        # Filter for classical music
-        classical_tracks = []
-        for track in saved_tracks:
-            if self.is_classical_music(track):
-                classical_tracks.append(track)
-        
+
+        classical_tracks = [t for t, is_classical, _ in self.classify_tracks(saved_tracks) if is_classical]
         if not classical_tracks:
             raise ValueError("No classical music found in your saved tracks")
-        
-        track_uris = [f"spotify:track:{track['id']}" for track in classical_tracks]
-        description = f"Your classical music collection ({len(classical_tracks)} tracks)"
-        
-        playlist = self.create_playlist_by_year_range(
-            name=playlist_name,
-            track_uris=track_uris,
-            description=description,
-            public=False
-        )
-        
-        print(f"✅ Created classical playlist '{playlist_name}' with {len(classical_tracks)} tracks")
-        
-        return {
-            "playlist": playlist,
-            "track_count": len(classical_tracks),
-            "type": "classical"
-        } 
-    
+
+        result = self.upsert_playlist_with_tracks(
+            playlist_name, classical_tracks, "Your classical music collection")
+        result["type"] = "classical"
+        self._report_playlist(playlist_name, result)
+        return result
+
+    # ------------------------------------------------------------------
+    # Debugging the classifier (all use classifier.classify's own reasons)
+    # ------------------------------------------------------------------
     def debug_classical_detection(self, track_name: str, artist_name: str = None) -> Dict[str, Any]:
-        """Debug why a track is being classified as classical music"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
-        # Search for the track
-        search_query = track_name
-        if artist_name:
-            search_query += f" {artist_name}"
-        
-        tracks = self.search_tracks(search_query, limit=5)
-        
+        """Explain how a track found by search is classified"""
+        query = f"{track_name} {artist_name}" if artist_name else track_name
+        tracks = self.search_tracks(query, limit=1)
         if not tracks:
             return {"error": "Track not found"}
-        
-        # Use the first result
-        track = tracks[0]
-        
-        debug_info = {
-            "track_name": track.get("name"),
-            "artist_name": ", ".join([a.get("name", "") for a in track.get("artists", [])]),
-            "album_name": track.get("album", {}).get("name", ""),
-            "is_classical": self.is_classical_music(track),
-            "reasons": [],
-            "genre_check": "Not checked"
-        }
-        
-        # Check each indicator
-        track_name_lower = track.get("name", "").lower()
-        album_name_lower = track.get("album", {}).get("name", "").lower()
-        artists = track.get("artists", [])
-        
-        # Check track name indicators
-        classical_title_indicators = [
-            "symphony", "concerto", "sonata", "opus", "no.", "movement",
-            "adagio", "allegro", "andante", "presto", "largo", "vivace",
-            "etude", "prelude", "fugue", "suite", "variation", "rondo",
-            "minuet", "scherzo", "intermezzo", "capriccio", "impromptu",
-            "nocturne", "ballade", "polonaise", "mazurka", "waltz"
-        ]
-        
-        for indicator in classical_title_indicators:
-            if indicator in track_name_lower:
-                debug_info["reasons"].append(f"Track name contains '{indicator}'")
-        
-        # Check album name indicators
-        for indicator in classical_title_indicators:
-            if indicator in album_name_lower:
-                debug_info["reasons"].append(f"Album name contains '{indicator}'")
-        
-        # Check artist name indicators
-        classical_artist_indicators = [
-            "orchestra", "symphony", "philharmonic", "ensemble", "quartet",
-            "trio", "duo", "academy", "conservatory"
-        ]
-        
-        for artist in artists:
-            artist_name_lower = artist.get("name", "").lower()
-            for indicator in classical_artist_indicators:
-                if indicator in artist_name_lower:
-                    debug_info["reasons"].append(f"Artist name contains '{indicator}'")
-        
-        # Check album genres
-        try:
-            album_id = track.get("album", {}).get("id")
-            if album_id:
-                album_details = self._make_request(f"https://api.spotify.com/v1/albums/{album_id}")
-                genres = album_details.get("genres", [])
-                debug_info["album_genres"] = genres
-                debug_info["genre_check"] = "Checked"
-                
-                # Check for classical music genres
-                classical_indicators = [
-                    "classical", "orchestral", "symphony", "concerto", "sonata",
-                    "opera", "chamber music", "baroque", "romantic", "medieval",
-                    "renaissance", "contemporary classical", "neoclassical"
-                ]
-                
-                for genre in genres:
-                    for indicator in classical_indicators:
-                        if indicator in genre.lower():
-                            debug_info["reasons"].append(f"Album genre contains '{indicator}': {genre}")
-        except Exception as e:
-            debug_info["genre_error"] = str(e)
-        
-        return debug_info
+        return self._explain_track(tracks[0])
 
     def debug_saved_track(self, track_name: str) -> Dict[str, Any]:
-        """Debug a specific track from saved songs by name"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
-        # Get all saved tracks
-        saved_tracks = self.get_all_user_saved_tracks()
-        
-        # Find the track by name
-        target_track = None
-        for track in saved_tracks:
-            if track_name.lower() in track.get("name", "").lower():
-                target_track = track
-                break
-        
-        if not target_track:
-            return {"error": f"Track '{track_name}' not found in saved tracks"}
-        
-        # Debug the actual track
-        debug_info = {
-            "track_name": target_track.get("name"),
-            "artist_name": ", ".join([a.get("name", "") for a in target_track.get("artists", [])]),
-            "album_name": target_track.get("album", {}).get("name", ""),
-            "is_classical": self.is_classical_music(target_track),
-            "reasons": []
-        }
-        
-        # Get detailed reasons
-        track_name_lower = target_track.get("name", "").lower()
-        album_name_lower = target_track.get("album", {}).get("name", "").lower()
-        
-        # Check for classical indicators
-        classical_indicators = [
-            "symphony", "concerto", "sonata", "opus", "no.", "movement",
-            "adagio", "allegro", "andante", "presto", "largo", "vivace",
-            "etude", "prelude", "fugue", "suite", "variation", "rondo",
-            "minuet", "scherzo", "intermezzo", "capriccio", "impromptu",
-            "nocturne", "ballade", "polonaise", "mazurka", "waltz"
-        ]
-        
-        for indicator in classical_indicators:
-            if indicator in track_name_lower:
-                debug_info["reasons"].append(f"Track name contains '{indicator}'")
-            if indicator in album_name_lower:
-                debug_info["reasons"].append(f"Album name contains '{indicator}'")
-        
-        return debug_info
+        """Explain how a track from your saved songs is classified"""
+        self._require_user_auth()
+        needle = track_name.lower()
+        for track in self.get_all_user_saved_tracks():
+            if needle in (track.get("name") or "").lower():
+                return self._explain_track(track)
+        return {"error": f"Track '{track_name}' not found in saved tracks"}
 
-    def analyze_classical_playlist_debug(self) -> List[Dict[str, Any]]:
-        """Analyze the classical playlist and debug each track"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
-        print("🎼 Analyzing classical playlist for debugging...")
-        
-        # Get all saved tracks
+    def analyze_classical_playlist_debug(self) -> Dict[str, Any]:
+        """Classify every saved track and list the classical ones with reasons"""
+        self._require_user_auth()
+
+        print("🎼 Analyzing your saved tracks for classical music...")
         saved_tracks = self.get_all_user_saved_tracks()
         print(f"Found {len(saved_tracks)} saved tracks")
-        
-        # Analyze each track
-        classical_tracks = []
-        non_classical_tracks = []
-        
-        for track in saved_tracks:
-            track_info = {
+
+        classical, non_classical = [], []
+        for track, is_classical, reasons in self.classify_tracks(saved_tracks):
+            info = {
                 "name": track.get("name", ""),
-                "artist": ", ".join([a.get("name", "") for a in track.get("artists", [])]),
-                "album": track.get("album", {}).get("name", ""),
-                "is_classical": self.is_classical_music(track),
-                "reasons": []
+                "artist": ", ".join(a.get("name", "") for a in track.get("artists", [])),
+                "album": (track.get("album") or {}).get("name", ""),
+                "is_classical": is_classical,
+                "reasons": reasons,
             }
-            
-            # Get reasons for classification
-            track_name_lower = track.get("name", "").lower()
-            album_name_lower = track.get("album", {}).get("name", "").lower()
-            artists = track.get("artists", [])
-            
-            # Check track name indicators
-            classical_title_indicators = [
-                "symphony no.", "concerto no.", "sonata no.", "opus no.", "movement",
-                "adagio", "allegro", "andante", "presto", "largo", "vivace",
-                "etude", "prelude", "fugue", "suite", "variation", "rondo",
-                "minuet", "scherzo", "intermezzo", "capriccio", "impromptu",
-                "nocturne", "ballade", "polonaise", "mazurka", "waltz"
-            ]
-            
-            for indicator in classical_title_indicators:
-                if indicator in track_name_lower:
-                    track_info["reasons"].append(f"Track name contains '{indicator}'")
-            
-            # Check for "opus" with number
-            if "opus" in track_name_lower:
-                import re
-                opus_pattern = r'opus\s+(?:no\.?\s*)?\d+'
-                if re.search(opus_pattern, track_name_lower):
-                    track_info["reasons"].append("Track name contains 'opus' with number")
-                else:
-                    track_info["reasons"].append("Track name contains 'opus' but no number")
-            
-            # Check artist name indicators
-            for artist in artists:
-                artist_name_lower = artist.get("name", "").lower()
-                
-                classical_artist_indicators = [
-                    "symphony orchestra", "philharmonic orchestra", "chamber orchestra",
-                    "string quartet", "piano trio", "wind quintet", "brass ensemble",
-                    "classical academy", "conservatory", "opera house"
-                ]
-                
-                if any(indicator in artist_name_lower for indicator in classical_artist_indicators):
-                    track_info["reasons"].append(f"Artist name contains classical indicator")
-                
-                # Handle orchestra
-                if "orchestra" in artist_name_lower:
-                    non_classical_orchestras = [
-                        "electric light orchestra", "electric orchestra", "rock orchestra",
-                        "jazz orchestra", "big band", "swing orchestra"
-                    ]
-                    if not any(non_classical in artist_name_lower for non_classical in non_classical_orchestras):
-                        classical_orchestra_indicators = [
-                            "symphony", "philharmonic", "chamber", "classical", "opera"
-                        ]
-                        if any(indicator in artist_name_lower for indicator in classical_orchestra_indicators):
-                            track_info["reasons"].append("Artist name contains classical orchestra")
-                
-                # Handle choir
-                if "choir" in artist_name_lower:
-                    non_classical_choirs = [
-                        "gospel choir", "house gospel choir", "pop choir", "rock choir",
-                        "jazz choir", "soul choir", "r&b choir", "hip hop choir"
-                    ]
-                    if not any(non_classical in artist_name_lower for non_classical in non_classical_choirs):
-                        classical_choir_indicators = [
-                            "symphony choir", "philharmonic choir", "orchestra choir",
-                            "classical choir", "opera choir", "chamber choir"
-                        ]
-                        if any(indicator in artist_name_lower for indicator in classical_choir_indicators):
-                            track_info["reasons"].append("Artist name contains classical choir")
-            
-            if track_info["is_classical"]:
-                classical_tracks.append(track_info)
-            else:
-                non_classical_tracks.append(track_info)
-        
+            (classical if is_classical else non_classical).append(info)
+
         return {
-            "classical": classical_tracks,
-            "non_classical": non_classical_tracks,
-            "total_classical": len(classical_tracks),
-            "total_non_classical": len(non_classical_tracks)
+            "classical": classical,
+            "non_classical": non_classical,
+            "total_classical": len(classical),
+            "total_non_classical": len(non_classical),
         }
 
     def get_comprehensive_decade_breakdown(self) -> Dict[str, Any]:
-        """Get a comprehensive breakdown of saved tracks by decade with classical music separated"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
+        """Breakdown of saved tracks by decade, classical vs non-classical"""
+        self._require_user_auth()
+
         print("📊 Creating comprehensive decade breakdown...")
-        
-        # Get all saved tracks
         saved_tracks = self.get_all_user_saved_tracks()
         print(f"Found {len(saved_tracks)} saved tracks")
-        
-        # Group tracks by decade and separate classical
-        decades = {}
-        classical_tracks = []
-        non_classical_tracks = []
-        
-        for track in saved_tracks:
-            # Extract release date from album
-            album = track.get("album", {})
-            release_date = album.get("release_date", "")
-            
-            if release_date:
-                try:
-                    year = int(release_date.split("-")[0])
-                    decade = (year // 10) * 10
-                    
-                    # Check if it's classical music
-                    if self.is_classical_music(track):
-                        classical_tracks.append(track)
-                        if decade not in decades:
-                            decades[decade] = {"classical": [], "non_classical": []}
-                        decades[decade]["classical"].append(track)
-                    else:
-                        non_classical_tracks.append(track)
-                        if decade not in decades:
-                            decades[decade] = {"classical": [], "non_classical": []}
-                        decades[decade]["non_classical"].append(track)
-                        
-                except (ValueError, IndexError):
-                    # Skip tracks with invalid release dates
-                    continue
-        
-        # Create summary
+
+        decades: Dict[int, Dict[str, int]] = {}
+        classical_total = 0
+        non_classical_total = 0
+        for track, is_classical, _ in self.classify_tracks(saved_tracks):
+            year = self._release_year(track)
+            if year is None:
+                continue
+            counts = decades.setdefault((year // 10) * 10, {"classical": 0, "non_classical": 0})
+            if is_classical:
+                counts["classical"] += 1
+                classical_total += 1
+            else:
+                counts["non_classical"] += 1
+                non_classical_total += 1
+
         summary = {
             "total_tracks": len(saved_tracks),
-            "classical_tracks": len(classical_tracks),
-            "non_classical_tracks": len(non_classical_tracks),
+            "classical_tracks": classical_total,
+            "non_classical_tracks": non_classical_total,
             "decades": {},
-            "decade_summary": {}
+            "decade_summary": {},
         }
-        
-        # Process each decade
-        for decade in sorted(decades.keys()):
-            decade_data = decades[decade]
-            classical_count = len(decade_data["classical"])
-            non_classical_count = len(decade_data["non_classical"])
-            total_count = classical_count + non_classical_count
-            
-            summary["decades"][decade] = {
-                "classical": classical_count,
-                "non_classical": non_classical_count,
-                "total": total_count
+        for decade in sorted(decades):
+            counts = decades[decade]
+            data = {
+                "total": counts["classical"] + counts["non_classical"],
+                "classical": counts["classical"],
+                "non_classical": counts["non_classical"],
             }
-            
-            summary["decade_summary"][f"{decade}s"] = {
-                "total": total_count,
-                "classical": classical_count,
-                "non_classical": non_classical_count
-            }
-        
-        return summary 
+            summary["decades"][decade] = data
+            summary["decade_summary"][f"{decade}s"] = data
+
+        return summary

@@ -17,6 +17,12 @@ from data_exporter import DataExporter
 
 console = Console()
 
+def get_personal_client() -> SpotifyClient:
+    """Create a client for personal data and log in before any spinner starts"""
+    client = SpotifyClient(use_user_auth=True)
+    client.ensure_logged_in()
+    return client
+
 def display_tracks_table(tracks, title="Tracks"):
     """Display tracks in a formatted table"""
     table = Table(title=title, show_header=True, header_style="bold magenta")
@@ -25,7 +31,6 @@ def display_tracks_table(tracks, title="Tracks"):
     table.add_column("Artist", style="green")
     table.add_column("Album", style="yellow")
     table.add_column("Duration", style="blue")
-    table.add_column("Popularity", style="red")
     
     for idx, track in enumerate(tracks, 1):
         duration_min = round(track.get('duration_ms', 0) / 60000, 2)
@@ -36,31 +41,7 @@ def display_tracks_table(tracks, title="Tracks"):
             track.get('name', 'N/A'),
             artists,
             track.get('album', {}).get('name', 'N/A'),
-            f"{duration_min} min",
-            str(track.get('popularity', 0))
-        )
-    
-    console.print(table)
-
-def display_artists_table(artists, title="Artists"):
-    """Display artists in a formatted table"""
-    table = Table(title=title, show_header=True, header_style="bold magenta")
-    table.add_column("#", style="dim", width=3)
-    table.add_column("Artist Name", style="cyan")
-    table.add_column("Genres", style="green")
-    table.add_column("Popularity", style="yellow")
-    table.add_column("Followers", style="blue")
-    
-    for idx, artist in enumerate(artists, 1):
-        genres = ', '.join(artist.get('genres', [])[:3])  # Show first 3 genres
-        followers = artist.get('followers', {}).get('total', 0)
-        
-        table.add_row(
-            str(idx),
-            artist.get('name', 'N/A'),
-            genres,
-            str(artist.get('popularity', 0)),
-            f"{followers:,}"
+            f"{duration_min} min"
         )
     
     console.print(table)
@@ -79,11 +60,36 @@ def display_playlists_table(playlists, title="Playlists"):
             str(idx),
             playlist.get('name', 'N/A'),
             playlist.get('owner', {}).get('display_name', 'N/A'),
-            str(playlist.get('tracks', {}).get('total', 0)),
+            str((playlist.get('items') or playlist.get('tracks') or {}).get('total', 0)),
             "Yes" if playlist.get('public', False) else "No"
         )
     
     console.print(table)
+
+def print_add_problems(result):
+    """Warn about tracks that were skipped or failed to add"""
+    if result.get("skipped"):
+        console.print(f"[yellow]⚠️  Skipped {result['skipped']} local/unavailable tracks[/yellow]")
+    if result.get("failed"):
+        console.print(f"[red]❌ {result['failed']} tracks failed to add:[/red]")
+        for error in result.get("errors", []):
+            console.print(f"[red]   • {error}[/red]")
+
+def print_artist_genres(result):
+    """Show the Spotify genres of each credited artist (classifier input)"""
+    console.print("\n[cyan]Artist genres (from Spotify):[/cyan]")
+    for artist, genres in result.get("artist_genres", {}).items():
+        console.print(f"• {artist}: {', '.join(genres) if genres else '[dim]none[/dim]'}")
+
+def describe_playlist_result(result):
+    """'Created' / 'Updated' line for an upserted playlist"""
+    action = "created" if result.get("created", True) else "updated"
+    console.print(f"\n[bold green]✅ Playlist {action}![/bold green]")
+    console.print(f"[cyan]Name:[/cyan] {result['playlist']['name']}")
+    added = f"{result['track_count']} added"
+    if result.get("already_present"):
+        added += f", {result['already_present']} already there"
+    console.print(f"[cyan]Tracks:[/cyan] {added}")
 
 @click.group()
 def cli():
@@ -109,9 +115,6 @@ def search_artist(name, export):
             
             progress.update(task, description="Getting artist details...")
             
-            # Get top tracks
-            top_tracks = client.get_artist_top_tracks(artist['id'])
-            
             # Get albums
             albums = client.get_artist_albums(artist['id'])
             
@@ -120,15 +123,10 @@ def search_artist(name, export):
         # Display artist info
         console.print(Panel(
             f"[bold cyan]{artist['name']}[/bold cyan]\n"
-            f"Followers: {artist.get('followers', {}).get('total', 0):,}\n"
-            f"Popularity: {artist.get('popularity', 0)}\n"
-            f"Genres: {', '.join(artist.get('genres', []))}",
+            f"Genres: {', '.join(artist.get('genres', [])) or 'N/A'}\n"
+            f"URL: {artist.get('external_urls', {}).get('spotify', 'N/A')}",
             title="Artist Information"
         ))
-        
-        # Display top tracks
-        if top_tracks:
-            display_tracks_table(top_tracks, f"Top Tracks by {artist['name']}")
         
         # Display albums
         if albums:
@@ -151,12 +149,8 @@ def search_artist(name, export):
         # Export if requested
         if export:
             exporter = DataExporter()
-            tracks_file = exporter.export_tracks_to_csv(top_tracks)
             albums_file = exporter.export_to_json(albums)
-            
-            console.print(f"[green]Data exported to:[/green]")
-            console.print(f"  Tracks: {tracks_file}")
-            console.print(f"  Albums: {albums_file}")
+            console.print(f"[green]Albums exported to: {albums_file}[/green]")
     
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
@@ -190,79 +184,25 @@ def search_tracks(query, limit, export):
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
 
-@cli.command()
-@click.option('--artist', '-a', help='Artist name for recommendations')
-@click.option('--track', '-t', help='Track name for recommendations')
-@click.option('--limit', '-l', default=20, help='Number of recommendations')
-@click.option('--export', '-e', is_flag=True, help='Export results to CSV')
-def get_recommendations(artist, track, limit, export):
-    """Get track recommendations (public data)"""
-    try:
-        client = SpotifyClient(use_user_auth=False)  # Use client credentials
-        
-        seed_artists = []
-        seed_tracks = []
-        
-        if artist:
-            with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
-                task = progress.add_task("Searching for artist...", total=None)
-                artist_data = client.search_artist(artist)
-                if artist_data:
-                    seed_artists = [artist_data['id']]
-                progress.update(task, description="Getting recommendations...")
-        
-        if track:
-            with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
-                task = progress.add_task("Searching for track...", total=None)
-                tracks = client.search_tracks(track, 1)
-                if tracks:
-                    seed_tracks = [tracks[0]['id']]
-                progress.update(task, description="Getting recommendations...")
-        
-        if not seed_artists and not seed_tracks:
-            console.print("[red]Please provide either --artist or --track parameter[/red]")
-            return
-        
-        recommendations = client.get_recommendations(
-            seed_artists=seed_artists,
-            seed_tracks=seed_tracks,
-            limit=limit
-        )
-        
-        if not recommendations:
-            console.print("[red]No recommendations found[/red]")
-            return
-        
-        display_tracks_table(recommendations, "Track Recommendations")
-        
-        if export:
-            exporter = DataExporter()
-            filename = exporter.export_tracks_to_csv(recommendations)
-            console.print(f"[green]Data exported to: {filename}[/green]")
-    
-    except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
-
 # Personal data commands (require user authentication)
 @cli.command()
 @click.option('--export', '-e', is_flag=True, help='Export results to CSV')
 def my_profile(export):
     """Get your Spotify profile information"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Getting your profile...", total=None)
             
-            client = SpotifyClient(use_user_auth=True)  # Use user authentication
             profile = client.get_current_user_profile()
             
             progress.update(task, description="Displaying results...")
         
         console.print(Panel(
-            f"[bold cyan]{profile['display_name']}[/bold cyan]\n"
-            f"Email: {profile.get('email', 'N/A')}\n"
-            f"Country: {profile.get('country', 'N/A')}\n"
-            f"Followers: {profile.get('followers', {}).get('total', 0):,}\n"
-            f"Product: {profile.get('product', 'N/A')}",
+            f"[bold cyan]{profile.get('display_name') or profile.get('id', 'N/A')}[/bold cyan]\n"
+            f"User ID: {profile.get('id', 'N/A')}\n"
+            f"URI: {profile.get('uri', 'N/A')}",
             title="Your Spotify Profile"
         ))
         
@@ -275,15 +215,16 @@ def my_profile(export):
         console.print(f"[red]Error: {e}[/red]")
 
 @cli.command()
-@click.option('--limit', '-l', default=50, help='Number of playlists to return')
+@click.option('--limit', '-l', default=None, type=int, help='Max playlists to show (default: all)')
 @click.option('--export', '-e', is_flag=True, help='Export results to CSV')
 def my_playlists(limit, export):
     """Get your Spotify playlists"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Getting your playlists...", total=None)
             
-            client = SpotifyClient(use_user_auth=True)  # Use user authentication
             playlists = client.get_user_playlists(limit)
             
             progress.update(task, description="Displaying results...")
@@ -308,10 +249,11 @@ def my_playlists(limit, export):
 def my_saved_tracks(limit, export):
     """Get your saved tracks"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Getting your saved tracks...", total=None)
             
-            client = SpotifyClient(use_user_auth=True)  # Use user authentication
             tracks = client.get_user_saved_tracks(limit)
             
             progress.update(task, description="Displaying results...")
@@ -339,10 +281,11 @@ def my_saved_tracks(limit, export):
 def my_top_tracks(limit, time_range, export):
     """Get your top tracks"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Getting your top tracks...", total=None)
             
-            client = SpotifyClient(use_user_auth=True)  # Use user authentication
             tracks = client.get_user_top_tracks(limit, time_range)
             
             progress.update(task, description="Displaying results...")
@@ -370,14 +313,15 @@ def my_top_tracks(limit, time_range, export):
 @cli.command()
 @click.option('--name', '-n', prompt='Playlist name', help='Name for the new playlist')
 @click.option('--description', '-d', default='', help='Description for the playlist')
-@click.option('--public', '-p', is_flag=True, default=True, help='Make playlist public')
+@click.option('--public/--private', '-p/-P', default=False, help='Make the playlist public (default: private)')
 def create_playlist(name, description, public):
     """Create a new playlist"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Creating playlist...", total=None)
             
-            client = SpotifyClient(use_user_auth=True)  # Use user authentication
             playlist = client.create_playlist(name, description, public)
             
             progress.update(task, description="Playlist created!")
@@ -404,19 +348,24 @@ def add_to_playlist(playlist_id, track_uris):
         # Parse track URIs
         uris = [uri.strip() for uri in track_uris.split(',')]
         
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Adding tracks to playlist...", total=None)
             
-            client = SpotifyClient(use_user_auth=True)  # Use user authentication
             result = client.add_tracks_to_playlist(playlist_id, uris)
             
             progress.update(task, description="Tracks added!")
         
-        console.print(Panel(
-            f"[bold green]✅ Tracks added successfully![/bold green]\n"
-            f"Added {len(uris)} tracks to playlist",
-            title="Tracks Added"
-        ))
+        if result["failed"]:
+            console.print(f"[yellow]Added {result['succeeded']}/{result['total']} tracks[/yellow]")
+            print_add_problems(result)
+        else:
+            console.print(Panel(
+                f"[bold green]✅ Tracks added successfully![/bold green]\n"
+                f"Added {result['succeeded']} tracks to playlist",
+                title="Tracks Added"
+            ))
     
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
@@ -426,10 +375,10 @@ def add_to_playlist(playlist_id, track_uris):
 def create_decade_playlists(decade):
     """Create playlists for each year in a decade from your liked songs"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Creating decade playlists...", total=None)
-            
-            client = SpotifyClient(use_user_auth=True)
             
             start_year = decade
             end_year = decade + 9
@@ -439,23 +388,33 @@ def create_decade_playlists(decade):
             progress.update(task, completed=True)
             
             if result:
-                console.print(f"\n[bold green]✅ Created {len(result)} playlists for the {decade}s![/bold green]")
+                created = sum(1 for item in result if item["created"])
+                console.print(f"\n[bold green]✅ {created} playlists created, "
+                              f"{len(result) - created} updated for the {decade}s[/bold green]")
                 
-                table = Table(title=f"Created Playlists for {decade}s")
+                table = Table(title=f"Playlists for the {decade}s")
                 table.add_column("Year", style="cyan")
                 table.add_column("Playlist Name", style="green")
-                table.add_column("Tracks", style="yellow")
+                table.add_column("Status", style="magenta")
+                table.add_column("Added", style="yellow")
+                table.add_column("Already there", style="dim")
                 table.add_column("URL", style="blue")
                 
                 for item in result:
                     table.add_row(
                         str(item["year"]),
                         item["playlist"]["name"],
+                        "Created" if item["created"] else "Updated",
                         str(item["track_count"]),
+                        str(item["already_present"]),
                         item["playlist"]["external_urls"]["spotify"]
                     )
                 
                 console.print(table)
+                for item in result:
+                    if item.get("skipped") or item.get("failed"):
+                        console.print(f"[bold]{item['year']}:[/bold]")
+                        print_add_problems(item)
             else:
                 console.print(f"[yellow]No tracks found for the {decade}s[/yellow]")
                 
@@ -470,10 +429,10 @@ def create_decade_playlists(decade):
 def create_year_range_playlist(start_year, end_year, name, include_classical):
     """Create a playlist with liked songs from a specific year range"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Creating year range playlist...", total=None)
-            
-            client = SpotifyClient(use_user_auth=True)
             
             result = client.create_year_range_playlist(
                 start_year=start_year,
@@ -484,11 +443,10 @@ def create_year_range_playlist(start_year, end_year, name, include_classical):
             
             progress.update(task, completed=True)
             
-            console.print(f"\n[bold green]✅ Playlist created successfully![/bold green]")
-            console.print(f"[cyan]Name:[/cyan] {result['playlist']['name']}")
-            console.print(f"[cyan]Tracks:[/cyan] {result['track_count']}")
+            describe_playlist_result(result)
             console.print(f"[cyan]Year Range:[/cyan] {result['year_range']}")
             console.print(f"[cyan]URL:[/cyan] {result['playlist']['external_urls']['spotify']}")
+            print_add_problems(result)
             
     except Exception as e:
         console.print(f"[red]❌ Error: {e}[/red]")
@@ -498,19 +456,18 @@ def create_year_range_playlist(start_year, end_year, name, include_classical):
 def create_classical_playlist(name):
     """Create a playlist with all your classical music"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Creating classical playlist...", total=None)
-            
-            client = SpotifyClient(use_user_auth=True)
             
             result = client.create_classical_playlist(playlist_name=name)
             
             progress.update(task, completed=True)
             
-            console.print(f"\n[bold green]✅ Classical playlist created successfully![/bold green]")
-            console.print(f"[cyan]Name:[/cyan] {result['playlist']['name']}")
-            console.print(f"[cyan]Tracks:[/cyan] {result['track_count']}")
+            describe_playlist_result(result)
             console.print(f"[cyan]URL:[/cyan] {result['playlist']['external_urls']['spotify']}")
+            print_add_problems(result)
             
     except Exception as e:
         console.print(f"[red]❌ Error: {e}[/red]")
@@ -520,10 +477,10 @@ def create_classical_playlist(name):
 def analyze_saved_tracks(include_classical):
     """Analyze your saved tracks and show distribution by year"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Analyzing saved tracks...", total=None)
-            
-            client = SpotifyClient(use_user_auth=True)
             
             tracks_by_year = client.analyze_saved_tracks_by_year(exclude_classical=not include_classical)
             
@@ -582,10 +539,10 @@ def analyze_saved_tracks(include_classical):
 def debug_classical(track, artist):
     """Debug why a track is being classified as classical music"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Debugging classical detection...", total=None)
-            
-            client = SpotifyClient(use_user_auth=True)
             
             result = client.debug_classical_detection(track, artist)
             
@@ -608,8 +565,7 @@ def debug_classical(track, artist):
             else:
                 console.print(f"\n[yellow]No classical indicators found[/yellow]")
             
-            if 'album_genres' in result:
-                console.print(f"\n[cyan]Album Genres:[/cyan] {', '.join(result['album_genres'])}")
+            print_artist_genres(result)
             
     except Exception as e:
         console.print(f"[red]❌ Error: {e}[/red]")
@@ -618,10 +574,10 @@ def debug_classical(track, artist):
 def debug_classical_playlist():
     """Debug the classical playlist and show all tracks being classified as classical"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Analyzing classical playlist...", total=None)
-            
-            client = SpotifyClient(use_user_auth=True)
             
             result = client.analyze_classical_playlist_debug()
             
@@ -662,10 +618,10 @@ def debug_classical_playlist():
 def decade_breakdown():
     """Show comprehensive decade breakdown with classical music separated"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Analyzing decades...", total=None)
-            
-            client = SpotifyClient(use_user_auth=True)
             
             result = client.get_comprehensive_decade_breakdown()
             
@@ -741,16 +697,14 @@ def interactive():
                 console.print(Panel(
                     "[bold]Available Commands:[/bold]\n"
                     "[cyan]Public Data (no login required):[/cyan]\n"
-                    "• search <artist_name> - Search for an artist\n"
+                    "• search <artist_name> - Search for an artist and their albums\n"
                     "• tracks <query> - Search for tracks\n"
-                    "• recommend <artist_name> - Get recommendations based on artist\n"
                     "\n[green]Personal Data (requires login):[/green]\n"
                     "• profile - Get your Spotify profile\n"
                     "• playlists - Get your playlists\n"
                     "• saved - Get your saved tracks\n"
                     "• top - Get your top tracks\n"
                     "• create <name> - Create a new playlist\n"
-                    "• add <playlist_id> <track_uris> - Add tracks to playlist\n"
                     "\n[blue]General:[/blue]\n"
                     "• help - Show this help\n"
                     "• quit - Exit the program",
@@ -763,8 +717,8 @@ def interactive():
                     artist = public_client.search_artist(artist_name)
                     if artist:
                         console.print(f"[green]Found artist: {artist['name']}[/green]")
-                        top_tracks = public_client.get_artist_top_tracks(artist['id'])
-                        display_tracks_table(top_tracks, f"Top Tracks by {artist['name']}")
+                        for album in public_client.get_artist_albums(artist['id'], 10):
+                            console.print(f"• {album.get('name', 'N/A')} ({album.get('release_date', 'N/A')})")
                     else:
                         console.print(f"[red]No artist found with name '{artist_name}'[/red]")
                 else:
@@ -778,24 +732,12 @@ def interactive():
                 else:
                     console.print("[red]Please provide a search query[/red]")
             
-            elif command.lower().startswith('recommend '):
-                artist_name = command[10:].strip()
-                if artist_name:
-                    artist = public_client.search_artist(artist_name)
-                    if artist:
-                        recommendations = public_client.get_recommendations(seed_artists=[artist['id']])
-                        display_tracks_table(recommendations, "Recommendations")
-                    else:
-                        console.print(f"[red]No artist found with name '{artist_name}'[/red]")
-                else:
-                    console.print("[red]Please provide an artist name[/red]")
-            
             elif command.lower() == 'profile':
                 if not personal_client:
                     personal_client = SpotifyClient(use_user_auth=True)
                 profile = personal_client.get_current_user_profile()
                 console.print(f"[green]Profile: {profile['display_name']}[/green]")
-                console.print(f"Email: {profile.get('email', 'N/A')}")
+                console.print(f"User ID: {profile.get('id', 'N/A')}")
             
             elif command.lower() == 'playlists':
                 if not personal_client:
@@ -839,10 +781,10 @@ def interactive():
 def debug_saved_track(track):
     """Debug a specific track from your saved songs"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Debugging saved track...", total=None)
-            
-            client = SpotifyClient(use_user_auth=True)
             
             result = client.debug_saved_track(track)
             
@@ -864,6 +806,7 @@ def debug_saved_track(track):
                     console.print(f"• {reason}")
             else:
                 console.print(f"\n[yellow]No classical indicators found[/yellow]")
+            print_artist_genres(result)
             
     except Exception as e:
         console.print(f"[red]❌ Error: {e}[/red]")
