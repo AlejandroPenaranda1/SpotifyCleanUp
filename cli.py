@@ -75,6 +75,22 @@ def print_add_problems(result):
         for error in result.get("errors", []):
             console.print(f"[red]   • {error}[/red]")
 
+def print_artist_genres(result):
+    """Show the Spotify genres of each credited artist (classifier input)"""
+    console.print("\n[cyan]Artist genres (from Spotify):[/cyan]")
+    for artist, genres in result.get("artist_genres", {}).items():
+        console.print(f"• {artist}: {', '.join(genres) if genres else '[dim]none[/dim]'}")
+
+def describe_playlist_result(result):
+    """'Created' / 'Updated' line for an upserted playlist"""
+    action = "created" if result.get("created", True) else "updated"
+    console.print(f"\n[bold green]✅ Playlist {action}![/bold green]")
+    console.print(f"[cyan]Name:[/cyan] {result['playlist']['name']}")
+    added = f"{result['track_count']} added"
+    if result.get("already_present"):
+        added += f", {result['already_present']} already there"
+    console.print(f"[cyan]Tracks:[/cyan] {added}")
+
 @click.group()
 def cli():
     """Enhanced Spotify API Explorer - Interactive CLI for exploring Spotify data with personal account access"""
@@ -372,19 +388,25 @@ def create_decade_playlists(decade):
             progress.update(task, completed=True)
             
             if result:
-                console.print(f"\n[bold green]✅ Created {len(result)} playlists for the {decade}s![/bold green]")
+                created = sum(1 for item in result if item["created"])
+                console.print(f"\n[bold green]✅ {created} playlists created, "
+                              f"{len(result) - created} updated for the {decade}s[/bold green]")
                 
-                table = Table(title=f"Created Playlists for {decade}s")
+                table = Table(title=f"Playlists for the {decade}s")
                 table.add_column("Year", style="cyan")
                 table.add_column("Playlist Name", style="green")
-                table.add_column("Tracks", style="yellow")
+                table.add_column("Status", style="magenta")
+                table.add_column("Added", style="yellow")
+                table.add_column("Already there", style="dim")
                 table.add_column("URL", style="blue")
                 
                 for item in result:
                     table.add_row(
                         str(item["year"]),
                         item["playlist"]["name"],
+                        "Created" if item["created"] else "Updated",
                         str(item["track_count"]),
+                        str(item["already_present"]),
                         item["playlist"]["external_urls"]["spotify"]
                     )
                 
@@ -421,9 +443,7 @@ def create_year_range_playlist(start_year, end_year, name, include_classical):
             
             progress.update(task, completed=True)
             
-            console.print(f"\n[bold green]✅ Playlist created successfully![/bold green]")
-            console.print(f"[cyan]Name:[/cyan] {result['playlist']['name']}")
-            console.print(f"[cyan]Tracks:[/cyan] {result['track_count']}")
+            describe_playlist_result(result)
             console.print(f"[cyan]Year Range:[/cyan] {result['year_range']}")
             console.print(f"[cyan]URL:[/cyan] {result['playlist']['external_urls']['spotify']}")
             print_add_problems(result)
@@ -445,9 +465,7 @@ def create_classical_playlist(name):
             
             progress.update(task, completed=True)
             
-            console.print(f"\n[bold green]✅ Classical playlist created successfully![/bold green]")
-            console.print(f"[cyan]Name:[/cyan] {result['playlist']['name']}")
-            console.print(f"[cyan]Tracks:[/cyan] {result['track_count']}")
+            describe_playlist_result(result)
             console.print(f"[cyan]URL:[/cyan] {result['playlist']['external_urls']['spotify']}")
             print_add_problems(result)
             
@@ -547,8 +565,7 @@ def debug_classical(track, artist):
             else:
                 console.print(f"\n[yellow]No classical indicators found[/yellow]")
             
-            if 'album_genres' in result:
-                console.print(f"\n[cyan]Album Genres:[/cyan] {', '.join(result['album_genres'])}")
+            print_artist_genres(result)
             
     except Exception as e:
         console.print(f"[red]❌ Error: {e}[/red]")
@@ -789,6 +806,7 @@ def debug_saved_track(track):
                     console.print(f"• {reason}")
             else:
                 console.print(f"\n[yellow]No classical indicators found[/yellow]")
+            print_artist_genres(result)
             
     except Exception as e:
         console.print(f"[red]❌ Error: {e}[/red]")

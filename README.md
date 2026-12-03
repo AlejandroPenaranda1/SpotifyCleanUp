@@ -127,6 +127,8 @@ python cli.py create-classical-playlist
 ```
 SpotifyCleanUp/
 ├── spotify_client.py    # Spotify API client (auth, requests, organizing logic)
+├── classifier.py        # Classical music rules: classify(track, genres) -> (bool, reasons)
+├── tests/               # Unit tests: python -m unittest discover tests
 ├── data_exporter.py     # Data export utilities
 ├── cli.py               # Command-line interface
 ├── setup.py             # Interactive setup helper
@@ -136,6 +138,27 @@ SpotifyCleanUp/
 ```
 
 Login tokens are cached in `~/.config/spotify-cleanup/tokens.json` (readable only by you).
+Artist genres are cached in `~/.config/spotify-cleanup/artist_genres.json` for 90 days.
+
+### How classical music is detected
+1. **Artist genres from Spotify** (main signal): a song is classical if any credited
+   artist has a classical genre (`classical`, `baroque`, `opera`, `chamber music`, ...).
+   Crossover, neoclassical metal, electronic, rock "orchestras" etc. don't count.
+2. If an artist has genres but none are classical, the song is not classical.
+3. Only when Spotify has no genres: strict title rules (catalog numbers like `BWV 1007`
+   or `Op. 9`, keys like `in C minor`, `Symphony No. 5`, `I. Allegro`), well-known
+   composer credits and orchestra names.
+
+Use `debug-saved-track -t "<name>"` to see the exact reasons and genres for a song.
+
+Spotify limits how many artist lookups an app can make per day. On a large library
+the first run may stop early; the rest are fetched on later runs, and until then
+those songs are classified by the title rules.
+
+### Running playlist commands again
+The year, decade and classical playlist commands update a playlist you already own
+with the same name, adding only songs it doesn't have yet. Running them twice does
+not create duplicates.
 
 ## 🔧 Core Components
 

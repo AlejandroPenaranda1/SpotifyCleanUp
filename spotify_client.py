@@ -16,6 +16,8 @@ import socket
 import time
 import webbrowser
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 from pathlib import Path
 from typing import Optional, Dict, List, Any, Tuple
 import requests
@@ -23,6 +25,8 @@ from requests import post, RequestException
 from dotenv import load_dotenv
 from urllib.parse import urlencode, parse_qs, urlparse
 from http.server import HTTPServer, BaseHTTPRequestHandler
+
+from classifier import classify
 
 load_dotenv()
 
@@ -34,6 +38,9 @@ AUTHORIZE_URL = "https://accounts.spotify.com/authorize"
 DEFAULT_REDIRECT_URI = "http://127.0.0.1:8888/callback"
 
 TOKEN_PATH = Path.home() / ".config" / "spotify-cleanup" / "tokens.json"
+GENRE_CACHE_PATH = TOKEN_PATH.parent / "artist_genres.json"
+GENRE_CACHE_MAX_AGE_SECONDS = 90 * 24 * 3600  # re-check an artist's genres after 90 days
+GENRE_FETCH_WORKERS = 2                        # parallel artist lookups (gentle on rate limits)
 
 LOGIN_TIMEOUT_SECONDS = 300
 
@@ -67,8 +74,10 @@ class SpotifyAuthError(Exception):
 class SpotifyAPIError(Exception):
     """Raised when a Spotify Web API request fails"""
 
-    def __init__(self, status_code: Optional[int], message: str, url: str):
+    def __init__(self, status_code: Optional[int], message: str, url: str,
+                 retry_after: Optional[int] = None):
         self.status_code = status_code
+        self.retry_after = retry_after
         self.message = message
         self.url = url
         path = url.replace(API_BASE, "")
@@ -169,6 +178,10 @@ class SpotifyClient:
         self.token_expires_at = 0
         self.use_user_auth = use_user_auth
         self.session = requests.Session()
+        self._token_lock = threading.RLock()  # artist lookups run in parallel
+        self._artist_genre_cache: Optional[Dict[str, Dict[str, Any]]] = None
+        self._genre_blocked_until = 0.0
+        self._own_playlists: Optional[Dict[str, Dict[str, Any]]] = None
 
         if not self.client_id:
             raise ValueError("CLIENT_ID must be set in .env file")
@@ -409,6 +422,10 @@ class SpotifyClient:
 
     def _get_token(self) -> str:
         """Get access token based on authentication mode"""
+        with self._token_lock:
+            return self._get_token_unlocked()
+
+    def _get_token_unlocked(self) -> str:
         if self.use_user_auth:
             # Try to load existing tokens first
             if not self.access_token and not self.refresh_token:
@@ -476,7 +493,8 @@ class SpotifyClient:
                     wait = 1
                 if wait > MAX_RETRY_AFTER_SECONDS:
                     raise SpotifyAPIError(
-                        429, f"Rate limited by Spotify for {wait} seconds; try again later", url)
+                        429, f"Rate limited by Spotify for {wait} seconds; try again later",
+                        url, retry_after=wait)
                 print(f"⏳ Rate limited by Spotify, waiting {wait}s...")
                 time.sleep(wait + 1)
                 continue
@@ -733,257 +751,272 @@ class SpotifyClient:
             "errors": add_result["errors"],
         }
 
-    def is_classical_music(self, track: Dict[str, Any]) -> bool:
-        """Detect if a track is classical music based on various indicators"""
-        # Check album genres first (most reliable)
-        album = track.get("album", {})
-        if album:
-            # Get album details to check genres
+    # ------------------------------------------------------------------
+    # Artist genres (cached on disk) and classical classification
+    # ------------------------------------------------------------------
+    def _genre_cache(self) -> Dict[str, Dict[str, Any]]:
+        """Artist ID -> {"g": genres, "t": fetched_at}, loaded once from disk"""
+        if self._artist_genre_cache is None:
+            self._artist_genre_cache = {}
+            self._genre_blocked_until = 0.0
             try:
-                album_id = album.get("id")
-                if album_id:
-                    album_details = self._make_request(f"/albums/{album_id}")
-                    genres = album_details.get("genres", [])
-                    
-                    # Check for classical music genres
-                    classical_indicators = [
-                        "classical", "orchestral", "symphony", "concerto", "sonata",
-                        "opera", "chamber music", "baroque", "romantic", "medieval",
-                        "renaissance", "contemporary classical", "neoclassical"
-                    ]
-                    
-                    for genre in genres:
-                        if any(indicator in genre.lower() for indicator in classical_indicators):
-                            return True
-            except Exception as e:
-                # If genre check fails, continue with other checks
+                with open(GENRE_CACHE_PATH, "r") as f:
+                    data = json.load(f)
+                if data.get("version") == 1:
+                    self._artist_genre_cache = data.get("artists", {})
+                    self._genre_blocked_until = data.get("blocked_until", 0.0)
+            except (FileNotFoundError, json.JSONDecodeError, OSError):
                 pass
-        
-        # Check track name for classical indicators (more specific)
-        track_name_lower = track.get("name", "").lower()
-        
-        # More specific classical title indicators that are less likely to appear in other genres
-        classical_title_indicators = [
-            "symphony no.", "concerto no.", "sonata no.", "opus no.", "movement",
-            "adagio", "allegro", "andante", "presto", "largo", "vivace",
-            "etude", "prelude", "fugue", "suite", "variation", "rondo",
-            "minuet", "scherzo", "intermezzo", "capriccio", "impromptu",
-            "nocturne", "ballade", "polonaise", "mazurka", "waltz"
-        ]
-        
-        # Check for classical patterns in track name
-        for indicator in classical_title_indicators:
-            if indicator in track_name_lower:
-                # Additional check for "rondo" - only if it's clearly classical context
-                if indicator == "rondo":
-                    # Check if it's likely classical rondo (e.g., "Rondo alla Turca", "Rondo in C")
-                    classical_rondo_patterns = [
-                        "rondo alla", "rondo in ", "rondo no.", "rondo op.", "rondo bwv"
-                    ]
-                    if not any(pattern in track_name_lower for pattern in classical_rondo_patterns):
-                        continue  # Skip non-classical rondo
-                return True
-        
-        # Check for "No." followed by a number (classical format like "No. 24")
-        import re
-        no_pattern = r'no\.\s*\d+'
-        if re.search(no_pattern, track_name_lower):
-            return True
-        
-        # Check for "opus" but only if it's followed by a number (classical format)
-        if "opus" in track_name_lower or "op." in track_name_lower:
-            # Look for "opus" or "op." followed by a number (e.g., "Opus 27", "Op. 21")
-            opus_pattern = r'(?:opus|op\.)\s+(?:no\.?\s*)?\d+'
-            if re.search(opus_pattern, track_name_lower):
-                return True
-            # If just "opus" without number, it's likely not classical
-            return False
-        
-        # Check for "MS." or "BWV" (Bach catalog numbers)
-        if "ms." in track_name_lower or "bwv" in track_name_lower:
-            return True
-        
-        # Check for specific classical terms
-        classical_terms = [
-            "caprice", "caprices", "concertino", "serenade", "aria", "overture",
-            "intermezzo", "impromptu", "etude", "prelude", "fugue", "suite"
-        ]
-        
-        for term in classical_terms:
-            if term in track_name_lower:
-                # Additional check for "aria" - only if it's clearly classical context
-                if term == "aria":
-                    # Check if it's likely classical aria (e.g., "Aria from La Traviata")
-                    classical_aria_patterns = [
-                        "aria from", "aria in", "aria no.", "aria op.", "aria bwv"
-                    ]
-                    if not any(pattern in track_name_lower for pattern in classical_aria_patterns):
-                        continue  # Skip non-classical aria (like "Ariana")
-                return True
-        
-        # Check artist name for classical indicators (very specific)
-        artists = track.get("artists", [])
-        for artist in artists:
-            artist_name = artist.get("name", "").lower()
-            
-            # Very specific classical artist indicators
-            classical_artist_indicators = [
-                "symphony orchestra", "philharmonic orchestra", "chamber orchestra",
-                "string quartet", "piano trio", "wind quintet", "brass ensemble",
-                "classical academy", "conservatory", "opera house"
-            ]
-            
-            # Check for specific classical ensemble names
-            if any(indicator in artist_name for indicator in classical_artist_indicators):
-                return True
-            
-            # Handle "orchestra" more carefully - exclude rock bands
-            if "orchestra" in artist_name:
-                # Exclude known rock bands and non-classical orchestras
-                non_classical_orchestras = [
-                    "electric light orchestra", "electric orchestra", "rock orchestra",
-                    "jazz orchestra", "big band", "swing orchestra"
-                ]
-                if not any(non_classical in artist_name for non_classical in non_classical_orchestras):
-                    # Check if it's a classical orchestra by looking for classical indicators
-                    classical_orchestra_indicators = [
-                        "symphony", "philharmonic", "chamber", "classical", "opera"
-                    ]
-                    if any(indicator in artist_name for indicator in classical_orchestra_indicators):
-                        return True
-            
-            # Handle "choir" more carefully - exclude gospel, pop choirs
-            if "choir" in artist_name:
-                # Exclude non-classical choirs
-                non_classical_choirs = [
-                    "gospel choir", "house gospel choir", "pop choir", "rock choir",
-                    "jazz choir", "soul choir", "r&b choir", "hip hop choir"
-                ]
-                if not any(non_classical in artist_name for non_classical in non_classical_choirs):
-                    # Check if it's a classical choir
-                    classical_choir_indicators = [
-                        "symphony choir", "philharmonic choir", "orchestra choir",
-                        "classical choir", "opera choir", "chamber choir"
-                    ]
-                    if any(indicator in artist_name for indicator in classical_choir_indicators):
-                        return True
-        
-        # Check album name for classical indicators (more specific)
-        album_name = album.get("name", "").lower()
-        
-        # Check for classical patterns in album name
-        for indicator in classical_title_indicators:
-            if indicator in album_name:
-                # Additional check for "rondo" in album name
-                if indicator == "rondo":
-                    classical_rondo_patterns = [
-                        "rondo alla", "rondo in ", "rondo no.", "rondo op.", "rondo bwv"
-                    ]
-                    if not any(pattern in album_name for pattern in classical_rondo_patterns):
+        return self._artist_genre_cache
+
+    def _save_genre_cache(self):
+        GENRE_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = GENRE_CACHE_PATH.with_suffix(".tmp")
+        with open(tmp, "w") as f:
+            json.dump({"version": 1, "blocked_until": self._genre_blocked_until,
+                       "artists": self._genre_cache()}, f)
+        os.replace(tmp, GENRE_CACHE_PATH)
+
+    def _fetch_artist_genres(self, artist_id: str) -> Tuple[str, List[str]]:
+        try:
+            return artist_id, self._make_request(f"/artists/{artist_id}").get("genres") or []
+        except SpotifyAPIError as e:
+            if e.status_code in (400, 404):  # unknown/removed artist
+                return artist_id, []
+            raise
+
+    def _warn_missing_genres(self, missing_count: int):
+        until = datetime.fromtimestamp(self._genre_blocked_until).strftime("%Y-%m-%d %H:%M")
+        print(f"⚠️  Spotify is limiting artist lookups until {until}. {missing_count} artists "
+              "have no genres yet, so their songs are classified by title rules only. "
+              "Run again after that time to fill them in.")
+
+    def get_artist_genres(self, artist_ids: List[str]) -> Dict[str, List[str]]:
+        """Genres for each artist, fetched once per artist and cached on disk.
+
+        artist_ids should be in priority order (most important first). If
+        Spotify blocks artist lookups for a long time (a daily cap), the
+        remaining artists are left out (unknown) instead of failing.
+        """
+        cache = self._genre_cache()
+        now = time.time()
+        unique_ids = list(dict.fromkeys(a for a in artist_ids if a))
+        missing = [a for a in unique_ids
+                   if a not in cache or now - cache[a].get("t", 0) > GENRE_CACHE_MAX_AGE_SECONDS]
+
+        if missing and self._genre_blocked_until > now:
+            self._warn_missing_genres(len(missing))
+        elif missing:
+            print(f"🎨 Looking up genres for {len(missing)} artists "
+                  f"({len(unique_ids) - len(missing)} already cached)...")
+            self._get_auth_header()  # make sure the token is fresh before going parallel
+            pool = ThreadPoolExecutor(max_workers=GENRE_FETCH_WORKERS)
+            done = 0
+            try:
+                futures = [pool.submit(self._fetch_artist_genres, a) for a in missing]
+                for future in as_completed(futures):
+                    if future.cancelled():
                         continue
-                return True
-        
-        # Check for "opus" in album name but only with numbers
-        if "opus" in album_name or "op." in album_name:
-            import re
-            opus_pattern = r'(?:opus|op\.)\s+(?:no\.?\s*)?\d+'
-            if re.search(opus_pattern, album_name):
-                return True
-            return False
-        
-        return False
-    
-    def analyze_saved_tracks_by_year(self, exclude_classical: bool = True) -> Dict[int, List[Dict[str, Any]]]:
-        """Analyze saved tracks and group them by release year"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
+                    error = future.exception()
+                    if error is not None:
+                        if (isinstance(error, SpotifyAPIError) and error.status_code == 429
+                                and error.retry_after):
+                            # Long block (daily cap): stop asking, keep what we have
+                            self._genre_blocked_until = max(self._genre_blocked_until,
+                                                            time.time() + error.retry_after)
+                            for f in futures:
+                                f.cancel()
+                            continue
+                        raise error
+                    artist_id, genres = future.result()
+                    cache[artist_id] = {"g": genres, "t": now}
+                    done += 1
+                    if done % 250 == 0:
+                        print(f"   {done}/{len(missing)} artists...")
+                        self._save_genre_cache()
+            finally:
+                pool.shutdown(wait=True, cancel_futures=True)
+                self._save_genre_cache()
+
+            still_missing = sum(1 for a in missing if a not in cache)
+            if still_missing:
+                self._warn_missing_genres(still_missing)
+
+        return {a: cache[a]["g"] for a in unique_ids if a in cache}
+
+    def classify_tracks(self, tracks: List[Dict[str, Any]]) -> List[Tuple[Dict[str, Any], bool, List[str]]]:
+        """Classify many tracks at once: [(track, is_classical, reasons)]"""
+        # Look up the most useful artists first (in case Spotify caps lookups):
+        # main artists of many songs, then main artists, then featured artists.
+        main_counts: Dict[str, int] = {}
+        other_counts: Dict[str, int] = {}
+        for t in tracks:
+            for position, artist in enumerate(t.get("artists") or []):
+                if artist.get("id"):
+                    counts = main_counts if position == 0 else other_counts
+                    counts[artist["id"]] = counts.get(artist["id"], 0) + 1
+        artist_ids = sorted(main_counts, key=main_counts.get, reverse=True)
+        artist_ids += [a for a in sorted(other_counts, key=other_counts.get, reverse=True)
+                       if a not in main_counts]
+        genres = self.get_artist_genres(artist_ids)
+        return [(t, *classify(t, genres)) for t in tracks]
+
+    def is_classical_music(self, track: Dict[str, Any]) -> bool:
+        """Detect if a single track is classical music (see classifier.py)"""
+        return self.classify_tracks([track])[0][1]
+
+    def _explain_track(self, track: Dict[str, Any]) -> Dict[str, Any]:
+        """Classification of one track with the genres and reasons behind it"""
+        _, is_classical, reasons = self.classify_tracks([track])[0]
+        genres = self.get_artist_genres([a.get("id") for a in track.get("artists", [])])
+        return {
+            "track_name": track.get("name"),
+            "artist_name": ", ".join(a.get("name", "") for a in track.get("artists", [])),
+            "album_name": (track.get("album") or {}).get("name", ""),
+            "is_classical": is_classical,
+            "reasons": reasons,
+            "artist_genres": {a.get("name", ""): genres.get(a.get("id"), [])
+                              for a in track.get("artists", [])},
+        }
+
+    @staticmethod
+    def _release_year(track: Dict[str, Any]) -> Optional[int]:
+        release_date = (track.get("album") or {}).get("release_date") or ""
+        try:
+            return int(release_date.split("-")[0])
+        except ValueError:
+            return None
+
+    # ------------------------------------------------------------------
+    # Organizing Liked Songs
+    # ------------------------------------------------------------------
+    def analyze_saved_tracks_by_year(self, exclude_classical: bool = True,
+                                     saved_tracks: Optional[List[Dict[str, Any]]] = None
+                                     ) -> Dict[int, List[Dict[str, Any]]]:
+        """Group saved tracks by release year (optionally without classical)"""
+        self._require_user_auth()
+
         print("📊 Analyzing your saved tracks by release year...")
+        if saved_tracks is None:
+            saved_tracks = self.get_all_user_saved_tracks()
+        print(f"Found {len(saved_tracks)} saved tracks")
+
         if exclude_classical:
             print("🎼 Excluding classical music from year-based analysis...")
-        
-        # Get all saved tracks
-        saved_tracks = self.get_all_user_saved_tracks()
-        print(f"Found {len(saved_tracks)} saved tracks")
-        
-        # Group tracks by release year
-        tracks_by_year = {}
-        classical_tracks = []
-        
-        for track in saved_tracks:
-            # Extract release date from album
-            album = track.get("album", {})
-            release_date = album.get("release_date", "")
-            
-            if release_date:
-                # Parse the release date (format: YYYY-MM-DD or YYYY)
-                try:
-                    year = int(release_date.split("-")[0])
-                    
-                    # Check if it's classical music
-                    if exclude_classical and self.is_classical_music(track):
-                        classical_tracks.append(track)
-                        continue
-                    
-                    if year not in tracks_by_year:
-                        tracks_by_year[year] = []
-                    tracks_by_year[year].append(track)
-                except (ValueError, IndexError):
-                    # Skip tracks with invalid release dates
-                    continue
-        
-        if exclude_classical and classical_tracks:
-            print(f"🎼 Excluded {len(classical_tracks)} classical tracks from year-based analysis")
-        
+            classified = self.classify_tracks(saved_tracks)
+        else:
+            classified = [(t, False, []) for t in saved_tracks]
+
+        tracks_by_year: Dict[int, List[Dict[str, Any]]] = {}
+        classical_count = 0
+        for track, is_classical, _ in classified:
+            year = self._release_year(track)
+            if year is None:
+                continue
+            if is_classical:
+                classical_count += 1
+                continue
+            tracks_by_year.setdefault(year, []).append(track)
+
+        if classical_count:
+            print(f"🎼 Excluded {classical_count} classical tracks from year-based analysis")
+
         return tracks_by_year
-    
-    def _report_created(self, label: str, result: Dict[str, Any]):
-        """Print an honest summary of a playlist that was just filled"""
-        line = f"Created playlist '{label}' with {result['track_count']} tracks"
-        if result["failed"] or result["skipped"]:
-            extras = []
-            if result["failed"]:
-                extras.append(f"{result['failed']} failed to add")
-            if result["skipped"]:
-                extras.append(f"{result['skipped']} local/unavailable skipped")
-            print(f"⚠️  {line} ({', '.join(extras)})")
+
+    def _own_playlists_by_name(self) -> Dict[str, Dict[str, Any]]:
+        """Playlists you own, by name (fetched once per client)"""
+        if self._own_playlists is None:
+            me = self.get_current_user_profile()["id"]
+            self._own_playlists = {}
+            for playlist in self.get_user_playlists():
+                if (playlist.get("owner") or {}).get("id") == me:
+                    self._own_playlists.setdefault(playlist.get("name"), playlist)
+        return self._own_playlists
+
+    def upsert_playlist_with_tracks(self, name: str, tracks: List[Dict[str, Any]],
+                                    description: str = "", public: bool = False) -> Dict[str, Any]:
+        """Create the playlist, or if you already own one with this name, add
+        only the tracks it doesn't have yet. Running it twice adds nothing.
+
+        Returns {"playlist", "created", "track_count" (added), "already_present",
+        "skipped" (local/no ID), "failed", "errors"}.
+        """
+        self._require_user_auth()
+        uris, skipped = self.track_uris(tracks)
+        uris = list(dict.fromkeys(uris))  # no duplicates within the playlist
+
+        playlists = self._own_playlists_by_name()
+        playlist = playlists.get(name)
+        created = playlist is None
+        if created:
+            playlist = self.create_playlist(name, description, public)
+            playlists[name] = playlist
+            existing = set()
+        else:
+            existing = {f"spotify:track:{t['id']}"
+                        for t in self.get_playlist_tracks(playlist["id"]) if t.get("id")}
+
+        new_uris = [uri for uri in uris if uri not in existing]
+        add_result = self.add_tracks_to_playlist(playlist["id"], new_uris)
+        return {
+            "playlist": playlist,
+            "created": created,
+            "track_count": add_result["succeeded"],
+            "already_present": len(uris) - len(new_uris),
+            "skipped": skipped,
+            "failed": add_result["failed"],
+            "errors": add_result["errors"],
+        }
+
+    def _report_playlist(self, label: str, result: Dict[str, Any]):
+        """Print an honest one-line summary of a created/updated playlist"""
+        action = "Created" if result["created"] else "Updated"
+        line = f"{action} playlist '{label}': {result['track_count']} added"
+        if result["already_present"]:
+            line += f", {result['already_present']} already there"
+        problems = []
+        if result["failed"]:
+            problems.append(f"{result['failed']} failed to add")
+        if result["skipped"]:
+            problems.append(f"{result['skipped']} local/unavailable skipped")
+        if problems:
+            print(f"⚠️  {line} ({', '.join(problems)})")
         else:
             print(f"✅ {line}")
 
     def create_decade_playlists(self, decade_start: int, decade_end: int = None) -> List[Dict[str, Any]]:
-        """Create one playlist per year of a decade from saved tracks"""
+        """Create (or update) one playlist per year of a decade from saved tracks"""
         self._require_user_auth()
 
         if decade_end is None:
             decade_end = decade_start + 9
 
         print(f"🎵 Creating playlists for {decade_start}s ({decade_start}-{decade_end})...")
-
         tracks_by_year = self.analyze_saved_tracks_by_year()
 
-        created_playlists = []
+        results = []
         for year in range(decade_start, decade_end + 1):
             tracks = tracks_by_year.get(year)
             if not tracks:
                 continue
 
             playlist_name = f"Liked Songs {year}"
-            description = f"Your liked songs released in {year} ({len(tracks)} tracks)"
             try:
-                result = self.create_playlist_with_tracks(playlist_name, tracks, description)
+                result = self.upsert_playlist_with_tracks(
+                    playlist_name, tracks, f"Your liked songs released in {year}")
             except SpotifyAPIError as e:
                 print(f"❌ Failed to create playlist for {year}: {e}")
                 continue
 
             result["year"] = year
-            created_playlists.append(result)
-            self._report_created(playlist_name, result)
+            results.append(result)
+            self._report_playlist(playlist_name, result)
 
-        return created_playlists
+        return results
 
     def create_year_range_playlist(self, start_year: int, end_year: int,
                                    playlist_name: str = None, exclude_classical: bool = True) -> Dict[str, Any]:
-        """Create a single playlist for a range of years"""
+        """Create (or update) a single playlist for a range of years"""
         self._require_user_auth()
 
         if not playlist_name:
@@ -991,9 +1024,6 @@ class SpotifyClient:
             playlist_name = f"Liked Songs {years}"
 
         print(f"🎵 Creating playlist for {start_year}-{end_year}...")
-        if exclude_classical:
-            print("🎼 Excluding classical music from playlist...")
-
         tracks_by_year = self.analyze_saved_tracks_by_year(exclude_classical=exclude_classical)
 
         all_tracks = []
@@ -1003,17 +1033,17 @@ class SpotifyClient:
         if not all_tracks:
             raise ValueError(f"No saved tracks found for years {start_year}-{end_year}")
 
-        description = f"Your liked songs released between {start_year} and {end_year} ({len(all_tracks)} tracks)"
+        description = f"Your liked songs released between {start_year} and {end_year}"
         if exclude_classical:
             description += " (classical music excluded)"
 
-        result = self.create_playlist_with_tracks(playlist_name, all_tracks, description)
+        result = self.upsert_playlist_with_tracks(playlist_name, all_tracks, description)
         result["year_range"] = f"{start_year}-{end_year}"
-        self._report_created(playlist_name, result)
+        self._report_playlist(playlist_name, result)
         return result
 
     def create_classical_playlist(self, playlist_name: str = None) -> Dict[str, Any]:
-        """Create a separate playlist for classical music"""
+        """Create (or update) a playlist with all classical saved tracks"""
         self._require_user_auth()
 
         playlist_name = playlist_name or "My Classical Collection"
@@ -1022,322 +1052,100 @@ class SpotifyClient:
         saved_tracks = self.get_all_user_saved_tracks()
         print(f"Found {len(saved_tracks)} saved tracks")
 
-        classical_tracks = [track for track in saved_tracks if self.is_classical_music(track)]
+        classical_tracks = [t for t, is_classical, _ in self.classify_tracks(saved_tracks) if is_classical]
         if not classical_tracks:
             raise ValueError("No classical music found in your saved tracks")
 
-        description = f"Your classical music collection ({len(classical_tracks)} tracks)"
-        result = self.create_playlist_with_tracks(playlist_name, classical_tracks, description)
+        result = self.upsert_playlist_with_tracks(
+            playlist_name, classical_tracks, "Your classical music collection")
         result["type"] = "classical"
-        self._report_created(playlist_name, result)
+        self._report_playlist(playlist_name, result)
         return result
 
+    # ------------------------------------------------------------------
+    # Debugging the classifier (all use classifier.classify's own reasons)
+    # ------------------------------------------------------------------
     def debug_classical_detection(self, track_name: str, artist_name: str = None) -> Dict[str, Any]:
-        """Debug why a track is being classified as classical music"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
-        # Search for the track
-        search_query = track_name
-        if artist_name:
-            search_query += f" {artist_name}"
-        
-        tracks = self.search_tracks(search_query, limit=5)
-        
+        """Explain how a track found by search is classified"""
+        query = f"{track_name} {artist_name}" if artist_name else track_name
+        tracks = self.search_tracks(query, limit=1)
         if not tracks:
             return {"error": "Track not found"}
-        
-        # Use the first result
-        track = tracks[0]
-        
-        debug_info = {
-            "track_name": track.get("name"),
-            "artist_name": ", ".join([a.get("name", "") for a in track.get("artists", [])]),
-            "album_name": track.get("album", {}).get("name", ""),
-            "is_classical": self.is_classical_music(track),
-            "reasons": [],
-            "genre_check": "Not checked"
-        }
-        
-        # Check each indicator
-        track_name_lower = track.get("name", "").lower()
-        album_name_lower = track.get("album", {}).get("name", "").lower()
-        artists = track.get("artists", [])
-        
-        # Check track name indicators
-        classical_title_indicators = [
-            "symphony", "concerto", "sonata", "opus", "no.", "movement",
-            "adagio", "allegro", "andante", "presto", "largo", "vivace",
-            "etude", "prelude", "fugue", "suite", "variation", "rondo",
-            "minuet", "scherzo", "intermezzo", "capriccio", "impromptu",
-            "nocturne", "ballade", "polonaise", "mazurka", "waltz"
-        ]
-        
-        for indicator in classical_title_indicators:
-            if indicator in track_name_lower:
-                debug_info["reasons"].append(f"Track name contains '{indicator}'")
-        
-        # Check album name indicators
-        for indicator in classical_title_indicators:
-            if indicator in album_name_lower:
-                debug_info["reasons"].append(f"Album name contains '{indicator}'")
-        
-        # Check artist name indicators
-        classical_artist_indicators = [
-            "orchestra", "symphony", "philharmonic", "ensemble", "quartet",
-            "trio", "duo", "academy", "conservatory"
-        ]
-        
-        for artist in artists:
-            artist_name_lower = artist.get("name", "").lower()
-            for indicator in classical_artist_indicators:
-                if indicator in artist_name_lower:
-                    debug_info["reasons"].append(f"Artist name contains '{indicator}'")
-        
-        # Check album genres
-        try:
-            album_id = track.get("album", {}).get("id")
-            if album_id:
-                album_details = self._make_request(f"/albums/{album_id}")
-                genres = album_details.get("genres", [])
-                debug_info["album_genres"] = genres
-                debug_info["genre_check"] = "Checked"
-                
-                # Check for classical music genres
-                classical_indicators = [
-                    "classical", "orchestral", "symphony", "concerto", "sonata",
-                    "opera", "chamber music", "baroque", "romantic", "medieval",
-                    "renaissance", "contemporary classical", "neoclassical"
-                ]
-                
-                for genre in genres:
-                    for indicator in classical_indicators:
-                        if indicator in genre.lower():
-                            debug_info["reasons"].append(f"Album genre contains '{indicator}': {genre}")
-        except Exception as e:
-            debug_info["genre_error"] = str(e)
-        
-        return debug_info
+        return self._explain_track(tracks[0])
 
     def debug_saved_track(self, track_name: str) -> Dict[str, Any]:
-        """Debug a specific track from saved songs by name"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
-        # Get all saved tracks
-        saved_tracks = self.get_all_user_saved_tracks()
-        
-        # Find the track by name
-        target_track = None
-        for track in saved_tracks:
-            if track_name.lower() in track.get("name", "").lower():
-                target_track = track
-                break
-        
-        if not target_track:
-            return {"error": f"Track '{track_name}' not found in saved tracks"}
-        
-        # Debug the actual track
-        debug_info = {
-            "track_name": target_track.get("name"),
-            "artist_name": ", ".join([a.get("name", "") for a in target_track.get("artists", [])]),
-            "album_name": target_track.get("album", {}).get("name", ""),
-            "is_classical": self.is_classical_music(target_track),
-            "reasons": []
-        }
-        
-        # Get detailed reasons
-        track_name_lower = target_track.get("name", "").lower()
-        album_name_lower = target_track.get("album", {}).get("name", "").lower()
-        
-        # Check for classical indicators
-        classical_indicators = [
-            "symphony", "concerto", "sonata", "opus", "no.", "movement",
-            "adagio", "allegro", "andante", "presto", "largo", "vivace",
-            "etude", "prelude", "fugue", "suite", "variation", "rondo",
-            "minuet", "scherzo", "intermezzo", "capriccio", "impromptu",
-            "nocturne", "ballade", "polonaise", "mazurka", "waltz"
-        ]
-        
-        for indicator in classical_indicators:
-            if indicator in track_name_lower:
-                debug_info["reasons"].append(f"Track name contains '{indicator}'")
-            if indicator in album_name_lower:
-                debug_info["reasons"].append(f"Album name contains '{indicator}'")
-        
-        return debug_info
+        """Explain how a track from your saved songs is classified"""
+        self._require_user_auth()
+        needle = track_name.lower()
+        for track in self.get_all_user_saved_tracks():
+            if needle in (track.get("name") or "").lower():
+                return self._explain_track(track)
+        return {"error": f"Track '{track_name}' not found in saved tracks"}
 
-    def analyze_classical_playlist_debug(self) -> List[Dict[str, Any]]:
-        """Analyze the classical playlist and debug each track"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
-        print("🎼 Analyzing classical playlist for debugging...")
-        
-        # Get all saved tracks
+    def analyze_classical_playlist_debug(self) -> Dict[str, Any]:
+        """Classify every saved track and list the classical ones with reasons"""
+        self._require_user_auth()
+
+        print("🎼 Analyzing your saved tracks for classical music...")
         saved_tracks = self.get_all_user_saved_tracks()
         print(f"Found {len(saved_tracks)} saved tracks")
-        
-        # Analyze each track
-        classical_tracks = []
-        non_classical_tracks = []
-        
-        for track in saved_tracks:
-            track_info = {
+
+        classical, non_classical = [], []
+        for track, is_classical, reasons in self.classify_tracks(saved_tracks):
+            info = {
                 "name": track.get("name", ""),
-                "artist": ", ".join([a.get("name", "") for a in track.get("artists", [])]),
-                "album": track.get("album", {}).get("name", ""),
-                "is_classical": self.is_classical_music(track),
-                "reasons": []
+                "artist": ", ".join(a.get("name", "") for a in track.get("artists", [])),
+                "album": (track.get("album") or {}).get("name", ""),
+                "is_classical": is_classical,
+                "reasons": reasons,
             }
-            
-            # Get reasons for classification
-            track_name_lower = track.get("name", "").lower()
-            album_name_lower = track.get("album", {}).get("name", "").lower()
-            artists = track.get("artists", [])
-            
-            # Check track name indicators
-            classical_title_indicators = [
-                "symphony no.", "concerto no.", "sonata no.", "opus no.", "movement",
-                "adagio", "allegro", "andante", "presto", "largo", "vivace",
-                "etude", "prelude", "fugue", "suite", "variation", "rondo",
-                "minuet", "scherzo", "intermezzo", "capriccio", "impromptu",
-                "nocturne", "ballade", "polonaise", "mazurka", "waltz"
-            ]
-            
-            for indicator in classical_title_indicators:
-                if indicator in track_name_lower:
-                    track_info["reasons"].append(f"Track name contains '{indicator}'")
-            
-            # Check for "opus" with number
-            if "opus" in track_name_lower:
-                import re
-                opus_pattern = r'opus\s+(?:no\.?\s*)?\d+'
-                if re.search(opus_pattern, track_name_lower):
-                    track_info["reasons"].append("Track name contains 'opus' with number")
-                else:
-                    track_info["reasons"].append("Track name contains 'opus' but no number")
-            
-            # Check artist name indicators
-            for artist in artists:
-                artist_name_lower = artist.get("name", "").lower()
-                
-                classical_artist_indicators = [
-                    "symphony orchestra", "philharmonic orchestra", "chamber orchestra",
-                    "string quartet", "piano trio", "wind quintet", "brass ensemble",
-                    "classical academy", "conservatory", "opera house"
-                ]
-                
-                if any(indicator in artist_name_lower for indicator in classical_artist_indicators):
-                    track_info["reasons"].append(f"Artist name contains classical indicator")
-                
-                # Handle orchestra
-                if "orchestra" in artist_name_lower:
-                    non_classical_orchestras = [
-                        "electric light orchestra", "electric orchestra", "rock orchestra",
-                        "jazz orchestra", "big band", "swing orchestra"
-                    ]
-                    if not any(non_classical in artist_name_lower for non_classical in non_classical_orchestras):
-                        classical_orchestra_indicators = [
-                            "symphony", "philharmonic", "chamber", "classical", "opera"
-                        ]
-                        if any(indicator in artist_name_lower for indicator in classical_orchestra_indicators):
-                            track_info["reasons"].append("Artist name contains classical orchestra")
-                
-                # Handle choir
-                if "choir" in artist_name_lower:
-                    non_classical_choirs = [
-                        "gospel choir", "house gospel choir", "pop choir", "rock choir",
-                        "jazz choir", "soul choir", "r&b choir", "hip hop choir"
-                    ]
-                    if not any(non_classical in artist_name_lower for non_classical in non_classical_choirs):
-                        classical_choir_indicators = [
-                            "symphony choir", "philharmonic choir", "orchestra choir",
-                            "classical choir", "opera choir", "chamber choir"
-                        ]
-                        if any(indicator in artist_name_lower for indicator in classical_choir_indicators):
-                            track_info["reasons"].append("Artist name contains classical choir")
-            
-            if track_info["is_classical"]:
-                classical_tracks.append(track_info)
-            else:
-                non_classical_tracks.append(track_info)
-        
+            (classical if is_classical else non_classical).append(info)
+
         return {
-            "classical": classical_tracks,
-            "non_classical": non_classical_tracks,
-            "total_classical": len(classical_tracks),
-            "total_non_classical": len(non_classical_tracks)
+            "classical": classical,
+            "non_classical": non_classical,
+            "total_classical": len(classical),
+            "total_non_classical": len(non_classical),
         }
 
     def get_comprehensive_decade_breakdown(self) -> Dict[str, Any]:
-        """Get a comprehensive breakdown of saved tracks by decade with classical music separated"""
-        if not self.use_user_auth:
-            raise ValueError("User authentication required for personal data")
-        
+        """Breakdown of saved tracks by decade, classical vs non-classical"""
+        self._require_user_auth()
+
         print("📊 Creating comprehensive decade breakdown...")
-        
-        # Get all saved tracks
         saved_tracks = self.get_all_user_saved_tracks()
         print(f"Found {len(saved_tracks)} saved tracks")
-        
-        # Group tracks by decade and separate classical
-        decades = {}
-        classical_tracks = []
-        non_classical_tracks = []
-        
-        for track in saved_tracks:
-            # Extract release date from album
-            album = track.get("album", {})
-            release_date = album.get("release_date", "")
-            
-            if release_date:
-                try:
-                    year = int(release_date.split("-")[0])
-                    decade = (year // 10) * 10
-                    
-                    # Check if it's classical music
-                    if self.is_classical_music(track):
-                        classical_tracks.append(track)
-                        if decade not in decades:
-                            decades[decade] = {"classical": [], "non_classical": []}
-                        decades[decade]["classical"].append(track)
-                    else:
-                        non_classical_tracks.append(track)
-                        if decade not in decades:
-                            decades[decade] = {"classical": [], "non_classical": []}
-                        decades[decade]["non_classical"].append(track)
-                        
-                except (ValueError, IndexError):
-                    # Skip tracks with invalid release dates
-                    continue
-        
-        # Create summary
+
+        decades: Dict[int, Dict[str, int]] = {}
+        classical_total = 0
+        non_classical_total = 0
+        for track, is_classical, _ in self.classify_tracks(saved_tracks):
+            year = self._release_year(track)
+            if year is None:
+                continue
+            counts = decades.setdefault((year // 10) * 10, {"classical": 0, "non_classical": 0})
+            if is_classical:
+                counts["classical"] += 1
+                classical_total += 1
+            else:
+                counts["non_classical"] += 1
+                non_classical_total += 1
+
         summary = {
             "total_tracks": len(saved_tracks),
-            "classical_tracks": len(classical_tracks),
-            "non_classical_tracks": len(non_classical_tracks),
+            "classical_tracks": classical_total,
+            "non_classical_tracks": non_classical_total,
             "decades": {},
-            "decade_summary": {}
+            "decade_summary": {},
         }
-        
-        # Process each decade
-        for decade in sorted(decades.keys()):
-            decade_data = decades[decade]
-            classical_count = len(decade_data["classical"])
-            non_classical_count = len(decade_data["non_classical"])
-            total_count = classical_count + non_classical_count
-            
-            summary["decades"][decade] = {
-                "classical": classical_count,
-                "non_classical": non_classical_count,
-                "total": total_count
+        for decade in sorted(decades):
+            counts = decades[decade]
+            data = {
+                "total": counts["classical"] + counts["non_classical"],
+                "classical": counts["classical"],
+                "non_classical": counts["non_classical"],
             }
-            
-            summary["decade_summary"][f"{decade}s"] = {
-                "total": total_count,
-                "classical": classical_count,
-                "non_classical": non_classical_count
-            }
-        
-        return summary 
+            summary["decades"][decade] = data
+            summary["decade_summary"][f"{decade}s"] = data
+
+        return summary
