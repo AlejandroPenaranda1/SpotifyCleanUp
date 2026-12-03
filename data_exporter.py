@@ -40,7 +40,6 @@ class DataExporter:
                 'album': track.get('album', {}).get('name', ''),
                 'duration_ms': track.get('duration_ms', 0),
                 'duration_min': round(track.get('duration_ms', 0) / 60000, 2),
-                'popularity': track.get('popularity', 0),
                 'track_id': track.get('id', ''),
                 'external_url': track.get('external_urls', {}).get('spotify', ''),
                 'release_date': track.get('album', {}).get('release_date', ''),
@@ -68,8 +67,6 @@ class DataExporter:
             artist_info = {
                 'name': artist.get('name', ''),
                 'artist_id': artist.get('id', ''),
-                'popularity': artist.get('popularity', 0),
-                'followers': artist.get('followers', {}).get('total', 0),
                 'genres': ', '.join(artist.get('genres', [])),
                 'external_url': artist.get('external_urls', {}).get('spotify', ''),
                 'type': artist.get('type', '')
@@ -78,19 +75,6 @@ class DataExporter:
         
         # Create DataFrame and export to CSV
         df = pd.DataFrame(artist_data)
-        df.to_csv(filename, index=False, encoding='utf-8')
-        
-        return filename
-    
-    @staticmethod
-    def export_audio_features_to_csv(features: List[Dict[str, Any]], filename: str = None) -> str:
-        """Export audio features data to CSV file"""
-        if filename is None:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            filename = f"audio_features_{timestamp}.csv"
-        
-        # Create DataFrame and export to CSV
-        df = pd.DataFrame(features)
         df.to_csv(filename, index=False, encoding='utf-8')
         
         return filename

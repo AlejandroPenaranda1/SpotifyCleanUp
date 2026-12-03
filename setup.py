@@ -95,7 +95,6 @@ def print_setup_instructions():
     print("Public Data (no login required):")
     print("  python cli.py search-artist --name 'Artist Name'")
     print("  python cli.py search-tracks --query 'Song Name'")
-    print("  python cli.py get-recommendations --artist 'Artist Name'")
     
     print("\nPersonal Data (requires login):")
     print("  python cli.py my-profile")

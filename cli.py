@@ -31,7 +31,6 @@ def display_tracks_table(tracks, title="Tracks"):
     table.add_column("Artist", style="green")
     table.add_column("Album", style="yellow")
     table.add_column("Duration", style="blue")
-    table.add_column("Popularity", style="red")
     
     for idx, track in enumerate(tracks, 1):
         duration_min = round(track.get('duration_ms', 0) / 60000, 2)
@@ -42,31 +41,7 @@ def display_tracks_table(tracks, title="Tracks"):
             track.get('name', 'N/A'),
             artists,
             track.get('album', {}).get('name', 'N/A'),
-            f"{duration_min} min",
-            str(track.get('popularity', 0))
-        )
-    
-    console.print(table)
-
-def display_artists_table(artists, title="Artists"):
-    """Display artists in a formatted table"""
-    table = Table(title=title, show_header=True, header_style="bold magenta")
-    table.add_column("#", style="dim", width=3)
-    table.add_column("Artist Name", style="cyan")
-    table.add_column("Genres", style="green")
-    table.add_column("Popularity", style="yellow")
-    table.add_column("Followers", style="blue")
-    
-    for idx, artist in enumerate(artists, 1):
-        genres = ', '.join(artist.get('genres', [])[:3])  # Show first 3 genres
-        followers = artist.get('followers', {}).get('total', 0)
-        
-        table.add_row(
-            str(idx),
-            artist.get('name', 'N/A'),
-            genres,
-            str(artist.get('popularity', 0)),
-            f"{followers:,}"
+            f"{duration_min} min"
         )
     
     console.print(table)
@@ -85,11 +60,20 @@ def display_playlists_table(playlists, title="Playlists"):
             str(idx),
             playlist.get('name', 'N/A'),
             playlist.get('owner', {}).get('display_name', 'N/A'),
-            str(playlist.get('tracks', {}).get('total', 0)),
+            str((playlist.get('items') or playlist.get('tracks') or {}).get('total', 0)),
             "Yes" if playlist.get('public', False) else "No"
         )
     
     console.print(table)
+
+def print_add_problems(result):
+    """Warn about tracks that were skipped or failed to add"""
+    if result.get("skipped"):
+        console.print(f"[yellow]⚠️  Skipped {result['skipped']} local/unavailable tracks[/yellow]")
+    if result.get("failed"):
+        console.print(f"[red]❌ {result['failed']} tracks failed to add:[/red]")
+        for error in result.get("errors", []):
+            console.print(f"[red]   • {error}[/red]")
 
 @click.group()
 def cli():
@@ -115,9 +99,6 @@ def search_artist(name, export):
             
             progress.update(task, description="Getting artist details...")
             
-            # Get top tracks
-            top_tracks = client.get_artist_top_tracks(artist['id'])
-            
             # Get albums
             albums = client.get_artist_albums(artist['id'])
             
@@ -126,15 +107,10 @@ def search_artist(name, export):
         # Display artist info
         console.print(Panel(
             f"[bold cyan]{artist['name']}[/bold cyan]\n"
-            f"Followers: {artist.get('followers', {}).get('total', 0):,}\n"
-            f"Popularity: {artist.get('popularity', 0)}\n"
-            f"Genres: {', '.join(artist.get('genres', []))}",
+            f"Genres: {', '.join(artist.get('genres', [])) or 'N/A'}\n"
+            f"URL: {artist.get('external_urls', {}).get('spotify', 'N/A')}",
             title="Artist Information"
         ))
-        
-        # Display top tracks
-        if top_tracks:
-            display_tracks_table(top_tracks, f"Top Tracks by {artist['name']}")
         
         # Display albums
         if albums:
@@ -157,12 +133,8 @@ def search_artist(name, export):
         # Export if requested
         if export:
             exporter = DataExporter()
-            tracks_file = exporter.export_tracks_to_csv(top_tracks)
             albums_file = exporter.export_to_json(albums)
-            
-            console.print(f"[green]Data exported to:[/green]")
-            console.print(f"  Tracks: {tracks_file}")
-            console.print(f"  Albums: {albums_file}")
+            console.print(f"[green]Albums exported to: {albums_file}[/green]")
     
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
@@ -191,59 +163,6 @@ def search_tracks(query, limit, export):
         if export:
             exporter = DataExporter()
             filename = exporter.export_tracks_to_csv(tracks)
-            console.print(f"[green]Data exported to: {filename}[/green]")
-    
-    except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
-
-@cli.command()
-@click.option('--artist', '-a', help='Artist name for recommendations')
-@click.option('--track', '-t', help='Track name for recommendations')
-@click.option('--limit', '-l', default=20, help='Number of recommendations')
-@click.option('--export', '-e', is_flag=True, help='Export results to CSV')
-def get_recommendations(artist, track, limit, export):
-    """Get track recommendations (public data)"""
-    try:
-        client = SpotifyClient(use_user_auth=False)  # Use client credentials
-        
-        seed_artists = []
-        seed_tracks = []
-        
-        if artist:
-            with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
-                task = progress.add_task("Searching for artist...", total=None)
-                artist_data = client.search_artist(artist)
-                if artist_data:
-                    seed_artists = [artist_data['id']]
-                progress.update(task, description="Getting recommendations...")
-        
-        if track:
-            with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
-                task = progress.add_task("Searching for track...", total=None)
-                tracks = client.search_tracks(track, 1)
-                if tracks:
-                    seed_tracks = [tracks[0]['id']]
-                progress.update(task, description="Getting recommendations...")
-        
-        if not seed_artists and not seed_tracks:
-            console.print("[red]Please provide either --artist or --track parameter[/red]")
-            return
-        
-        recommendations = client.get_recommendations(
-            seed_artists=seed_artists,
-            seed_tracks=seed_tracks,
-            limit=limit
-        )
-        
-        if not recommendations:
-            console.print("[red]No recommendations found[/red]")
-            return
-        
-        display_tracks_table(recommendations, "Track Recommendations")
-        
-        if export:
-            exporter = DataExporter()
-            filename = exporter.export_tracks_to_csv(recommendations)
             console.print(f"[green]Data exported to: {filename}[/green]")
     
     except Exception as e:
@@ -280,7 +199,7 @@ def my_profile(export):
         console.print(f"[red]Error: {e}[/red]")
 
 @cli.command()
-@click.option('--limit', '-l', default=50, help='Number of playlists to return')
+@click.option('--limit', '-l', default=None, type=int, help='Max playlists to show (default: all)')
 @click.option('--export', '-e', is_flag=True, help='Export results to CSV')
 def my_playlists(limit, export):
     """Get your Spotify playlists"""
@@ -378,7 +297,7 @@ def my_top_tracks(limit, time_range, export):
 @cli.command()
 @click.option('--name', '-n', prompt='Playlist name', help='Name for the new playlist')
 @click.option('--description', '-d', default='', help='Description for the playlist')
-@click.option('--public', '-p', is_flag=True, default=True, help='Make playlist public')
+@click.option('--public/--private', '-p/-P', default=False, help='Make the playlist public (default: private)')
 def create_playlist(name, description, public):
     """Create a new playlist"""
     try:
@@ -422,11 +341,15 @@ def add_to_playlist(playlist_id, track_uris):
             
             progress.update(task, description="Tracks added!")
         
-        console.print(Panel(
-            f"[bold green]✅ Tracks added successfully![/bold green]\n"
-            f"Added {len(uris)} tracks to playlist",
-            title="Tracks Added"
-        ))
+        if result["failed"]:
+            console.print(f"[yellow]Added {result['succeeded']}/{result['total']} tracks[/yellow]")
+            print_add_problems(result)
+        else:
+            console.print(Panel(
+                f"[bold green]✅ Tracks added successfully![/bold green]\n"
+                f"Added {result['succeeded']} tracks to playlist",
+                title="Tracks Added"
+            ))
     
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
@@ -466,6 +389,10 @@ def create_decade_playlists(decade):
                     )
                 
                 console.print(table)
+                for item in result:
+                    if item.get("skipped") or item.get("failed"):
+                        console.print(f"[bold]{item['year']}:[/bold]")
+                        print_add_problems(item)
             else:
                 console.print(f"[yellow]No tracks found for the {decade}s[/yellow]")
                 
@@ -499,6 +426,7 @@ def create_year_range_playlist(start_year, end_year, name, include_classical):
             console.print(f"[cyan]Tracks:[/cyan] {result['track_count']}")
             console.print(f"[cyan]Year Range:[/cyan] {result['year_range']}")
             console.print(f"[cyan]URL:[/cyan] {result['playlist']['external_urls']['spotify']}")
+            print_add_problems(result)
             
     except Exception as e:
         console.print(f"[red]❌ Error: {e}[/red]")
@@ -521,6 +449,7 @@ def create_classical_playlist(name):
             console.print(f"[cyan]Name:[/cyan] {result['playlist']['name']}")
             console.print(f"[cyan]Tracks:[/cyan] {result['track_count']}")
             console.print(f"[cyan]URL:[/cyan] {result['playlist']['external_urls']['spotify']}")
+            print_add_problems(result)
             
     except Exception as e:
         console.print(f"[red]❌ Error: {e}[/red]")
@@ -751,16 +680,14 @@ def interactive():
                 console.print(Panel(
                     "[bold]Available Commands:[/bold]\n"
                     "[cyan]Public Data (no login required):[/cyan]\n"
-                    "• search <artist_name> - Search for an artist\n"
+                    "• search <artist_name> - Search for an artist and their albums\n"
                     "• tracks <query> - Search for tracks\n"
-                    "• recommend <artist_name> - Get recommendations based on artist\n"
                     "\n[green]Personal Data (requires login):[/green]\n"
                     "• profile - Get your Spotify profile\n"
                     "• playlists - Get your playlists\n"
                     "• saved - Get your saved tracks\n"
                     "• top - Get your top tracks\n"
                     "• create <name> - Create a new playlist\n"
-                    "• add <playlist_id> <track_uris> - Add tracks to playlist\n"
                     "\n[blue]General:[/blue]\n"
                     "• help - Show this help\n"
                     "• quit - Exit the program",
@@ -773,8 +700,8 @@ def interactive():
                     artist = public_client.search_artist(artist_name)
                     if artist:
                         console.print(f"[green]Found artist: {artist['name']}[/green]")
-                        top_tracks = public_client.get_artist_top_tracks(artist['id'])
-                        display_tracks_table(top_tracks, f"Top Tracks by {artist['name']}")
+                        for album in public_client.get_artist_albums(artist['id'], 10):
+                            console.print(f"• {album.get('name', 'N/A')} ({album.get('release_date', 'N/A')})")
                     else:
                         console.print(f"[red]No artist found with name '{artist_name}'[/red]")
                 else:
@@ -787,18 +714,6 @@ def interactive():
                     display_tracks_table(tracks, f"Search Results for '{query}'")
                 else:
                     console.print("[red]Please provide a search query[/red]")
-            
-            elif command.lower().startswith('recommend '):
-                artist_name = command[10:].strip()
-                if artist_name:
-                    artist = public_client.search_artist(artist_name)
-                    if artist:
-                        recommendations = public_client.get_recommendations(seed_artists=[artist['id']])
-                        display_tracks_table(recommendations, "Recommendations")
-                    else:
-                        console.print(f"[red]No artist found with name '{artist_name}'[/red]")
-                else:
-                    console.print("[red]Please provide an artist name[/red]")
             
             elif command.lower() == 'profile':
                 if not personal_client:

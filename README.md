@@ -5,16 +5,15 @@ A comprehensive Python application for exploring Spotify's Web API with **person
 ## ✨ Features
 
 ### 🔍 Public Data Access (No Login Required)
-- **Artist Search & Analysis**: Search for artists and get detailed information
-- **Track Discovery**: Search for tracks and get audio features
-- **Recommendations**: Get personalized track recommendations
-- **Playlist Analysis**: Explore public playlist contents and metadata
+- **Artist Search**: Search for artists and list their albums
+- **Track Discovery**: Search for tracks
 
 ### 👤 Personal Data Access (Requires Login)
 - **Your Profile**: Access your Spotify profile information
 - **Your Playlists**: View and manage your personal playlists
 - **Your Saved Tracks**: Access your liked songs library
 - **Your Top Tracks**: Get your most played tracks (4 weeks, 6 months, all time)
+- **Organize Liked Songs**: Build playlists by release year, decade or year range, and split out classical music
 - **Recently Played**: See your recently played tracks
 - **Create Playlists**: Create new playlists in your account
 - **Add/Remove Tracks**: Manage tracks in your playlists
@@ -49,18 +48,22 @@ A comprehensive Python application for exploring Spotify's Web API with **person
    - Create a new application
    - Get your `CLIENT_ID` and `CLIENT_SECRET`
    - **For personal data**: Add `http://127.0.0.1:8888/callback` to Redirect URIs
+     (Spotify no longer accepts `localhost`; the URI must match `.env` exactly)
+   - In Development Mode the **app owner needs Spotify Premium**, and anyone else
+     who logs in must be added under *User Management* (max 5 users)
 
-2. **Python 3.8+**: Make sure you have Python installed
+2. **Python 3.9+**: Make sure you have Python installed
 
 ### Installation
 
 1. **Clone or navigate to the project directory**:
    ```bash
-   cd /Users/alejandropenaranda/Projects/SpotifyAPI
+   cd SpotifyCleanUp
    ```
 
-2. **Install dependencies**:
+2. **Install dependencies** (in a virtual environment):
    ```bash
+   python3 -m venv .venv && source .venv/bin/activate
    pip install -r requirements.txt
    ```
 
@@ -73,13 +76,6 @@ A comprehensive Python application for exploring Spotify's Web API with **person
    ```
 
 ## 📖 Usage
-
-### Basic Usage
-
-Run the enhanced example to see both public and personal data access:
-```bash
-python example.py
-```
 
 ### Interactive CLI
 
@@ -97,9 +93,6 @@ python cli.py search-artist --name "The Weeknd" --export
 
 # Search for Tracks
 python cli.py search-tracks --query "Blinding Lights" --limit 10 --export
-
-# Get Recommendations
-python cli.py get-recommendations --artist "The Weeknd" --limit 20 --export
 ```
 
 #### Personal Data (Requires Login)
@@ -108,7 +101,7 @@ python cli.py get-recommendations --artist "The Weeknd" --limit 20 --export
 python cli.py my-profile --export
 
 # Get your playlists
-python cli.py my-playlists --limit 50 --export
+python cli.py my-playlists --export
 
 # Get your saved tracks
 python cli.py my-saved-tracks --limit 50 --export
@@ -116,27 +109,33 @@ python cli.py my-saved-tracks --limit 50 --export
 # Get your top tracks
 python cli.py my-top-tracks --limit 20 --time-range medium_term --export
 
-# Create a new playlist
+# Create a new playlist (private by default; add --public for a public one)
 python cli.py create-playlist --name "My New Playlist" --description "Created via API"
 
 # Add tracks to playlist
 python cli.py add-to-playlist --playlist-id "playlist_id" --track-uris "spotify:track:track_id1,spotify:track:track_id2"
+
+# Organize your liked songs
+python cli.py analyze-saved-tracks
+python cli.py create-year-range-playlist --start-year 2000 --end-year 2009
+python cli.py create-decade-playlists --decade 1990
+python cli.py create-classical-playlist
 ```
 
 ## 🏗️ Project Structure
 
 ```
-SpotifyAPI/
-├── main.py              # Main entry point with examples
-├── spotify_client.py    # Enhanced Spotify API client (dual auth modes)
+SpotifyCleanUp/
+├── spotify_client.py    # Spotify API client (auth, requests, organizing logic)
 ├── data_exporter.py     # Data export utilities
-├── cli.py              # Enhanced interactive command-line interface
-├── example.py          # Enhanced example with personal data
+├── cli.py               # Command-line interface
+├── setup.py             # Interactive setup helper
 ├── requirements.txt     # Python dependencies
-├── .env                # Environment variables (create this)
-├── .spotify_tokens.json # Cached authentication tokens (auto-generated)
-└── README.md           # This file
+├── .env                 # Environment variables (create this)
+└── README.md            # This file
 ```
+
+Login tokens are cached in `~/.config/spotify-cleanup/tokens.json` (readable only by you).
 
 ## 🔧 Core Components
 
@@ -177,26 +176,28 @@ filename = exporter.export_to_json(data)
 
 ## 🎯 Available API Endpoints
 
-### Public Data Endpoints (Client Credentials Flow)
-- **Artist Search**: `GET /v1/search?type=artist`
-- **Artist Top Tracks**: `GET /v1/artists/{id}/top-tracks`
-- **Artist Albums**: `GET /v1/artists/{id}/albums`
-- **Track Search**: `GET /v1/search?type=track`
-- **Audio Features**: `GET /v1/audio-features/{id}`
-- **Recommendations**: `GET /v1/recommendations`
-- **Public Playlist Details**: `GET /v1/playlists/{id}`
+Uses the Spotify Web API as of the February 2026 changes.
 
-### Personal Data Endpoints (Authorization Code Flow)
+### Public Data Endpoints (Client Credentials Flow)
+- **Artist Search**: `GET /v1/search?type=artist` (max 10 results per request)
+- **Artist Albums**: `GET /v1/artists/{id}/albums` (max 10 per request)
+- **Track Search**: `GET /v1/search?type=track` (paged 10 at a time)
+- **Track Details**: `GET /v1/tracks/{id}`
+
+### Personal Data Endpoints (Authorization Code Flow with PKCE)
 - **User Profile**: `GET /v1/me`
 - **User Playlists**: `GET /v1/me/playlists`
+- **Playlist Tracks**: `GET /v1/playlists/{id}/items`
 - **Saved Tracks**: `GET /v1/me/tracks`
 - **Top Tracks**: `GET /v1/me/top/tracks`
 - **Recently Played**: `GET /v1/me/player/recently-played`
-- **Create Playlist**: `POST /v1/users/{user_id}/playlists`
-- **Add Tracks to Playlist**: `POST /v1/playlists/{id}/tracks`
-- **Remove Tracks from Playlist**: `DELETE /v1/playlists/{id}/tracks`
-- **Save Track**: `PUT /v1/me/tracks`
-- **Remove Saved Track**: `DELETE /v1/me/tracks`
+- **Create Playlist**: `POST /v1/me/playlists`
+- **Add Tracks to Playlist**: `POST /v1/playlists/{id}/items` (batches of 100)
+- **Remove Tracks from Playlist**: `DELETE /v1/playlists/{id}/items` (batches of 100)
+- **Save / Remove Tracks**: `PUT` / `DELETE /v1/me/library` (batches of 40)
+
+Requests are retried automatically on rate limits (honouring `Retry-After`),
+server errors and expired tokens.
 
 ## 🔐 Authentication Modes
 
@@ -206,8 +207,8 @@ filename = exporter.export_to_json(data)
 - Perfect for searching artists, tracks, and public playlists
 - No personal data access
 
-### Authorization Code Flow (Personal Data)
-- **Requires user authentication**
+### Authorization Code Flow with PKCE (Personal Data)
+- **Requires user authentication** in the browser (no client secret needed)
 - Access to your personal Spotify data
 - Can create and manage your playlists
 - Can access your saved tracks and listening history
@@ -216,9 +217,8 @@ filename = exporter.export_to_json(data)
 ## 📊 Data Export Features
 
 ### CSV Export
-- **Track Data**: Name, artist, album, duration, popularity, etc.
-- **Artist Data**: Name, followers, genres, popularity
-- **Audio Features**: Danceability, energy, tempo, etc.
+- **Track Data**: Name, artist, album, duration, release date, etc.
+- **Artist Data**: Name, genres
 - **Personal Data**: Your playlists, saved tracks, top tracks
 
 ### JSON Export
@@ -238,9 +238,8 @@ filename = exporter.export_to_json(data)
 ### Available Commands
 
 #### Public Data Commands
-- `search <artist_name>` - Search for artists
+- `search <artist_name>` - Search for an artist and list their albums
 - `tracks <query>` - Search for tracks
-- `recommend <artist_name>` - Get recommendations
 
 #### Personal Data Commands
 - `profile` - Get your Spotify profile
@@ -248,7 +247,6 @@ filename = exporter.export_to_json(data)
 - `saved` - Get your saved tracks
 - `top` - Get your top tracks
 - `create <name>` - Create a new playlist
-- `add <playlist_id> <track_uris>` - Add tracks to playlist
 
 #### General Commands
 - `help` - Show available commands
@@ -259,7 +257,7 @@ filename = exporter.export_to_json(data)
 - **Environment Variables**: Sensitive data stored in `.env` file
 - **Token Management**: Automatic token refresh and secure caching
 - **Error Handling**: Comprehensive error handling and user feedback
-- **Rate Limiting**: Built-in request throttling
+- **Rate Limiting**: Automatic retry with `Retry-After` on HTTP 429
 - **Input Validation**: Proper validation of user inputs
 - **Privacy**: Personal data access requires explicit user consent
 
@@ -275,9 +273,6 @@ filename = exporter.export_to_json(data)
 ### Testing
 
 ```bash
-# Test basic functionality
-python example.py
-
 # Test CLI commands (public data)
 python cli.py search-artist --name "Test Artist"
 
@@ -286,91 +281,6 @@ python cli.py my-profile
 
 # Test interactive mode
 python cli.py interactive
-```
-
-## 📝 Example Output
-
-```
-🎵 Enhanced Spotify API Project - Personal Data Access
-======================================================
-
-1. Public Data Access (No Login Required)
-==========================================
-
-✅ Public client initialized successfully
-
-Searching for artist: Drake
-✅ Found: Drake
-   Followers: 52,345,678
-   Genres: hip hop, rap, canadian hip hop
-
-   Top Tracks (10 found):
-   1. God's Plan - Drake
-   2. One Dance - Drake, WizKid, Kyla
-   3. In My Feelings - Drake
-   4. Hotline Bling - Drake
-   5. Started From the Bottom - Drake
-
-2. Personal Data Access (Requires Login)
-========================================
-
-⚠️  This will open your browser for Spotify authentication
-You'll need to authorize the app to access your personal data.
-
-Continue with personal data access? (y/n): y
-
-✅ Personal client initialized successfully
-
-Getting your Spotify profile...
-✅ Profile loaded: John Doe
-   Email: john.doe@example.com
-   Country: US
-   Product: premium
-
-Getting your playlists...
-✅ Found 15 playlists:
-   1. My Favorites (45 tracks)
-   2. Workout Mix (23 tracks)
-   3. Chill Vibes (67 tracks)
-   4. Party Hits (34 tracks)
-   5. Study Music (12 tracks)
-
-Getting your saved tracks...
-✅ Found 234 saved tracks:
-   1. Blinding Lights - The Weeknd
-   2. As It Was - Harry Styles
-   3. Bad Habit - Steve Lacy
-   4. Late Night Talking - Harry Styles
-   5. Hold Me Closer - Elton John, Britney Spears
-
-Getting your top tracks...
-✅ Found 20 top tracks:
-   1. Good 4 U - Olivia Rodrigo
-   2. As It Was - Harry Styles
-   3. Bad Habit - Steve Lacy
-   4. Late Night Talking - Harry Styles
-   5. Hold Me Closer - Elton John, Britney Spears
-
-3. Playlist Management
-======================
-
-Create a test playlist? (y/n): y
-Creating playlist: Test Playlist from API
-✅ Playlist created successfully!
-   Name: Test Playlist from API
-   ID: 37i9dQZF1DXcBWIGoYBM5M
-   URL: https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M
-✅ Added 3 tracks to playlist
-
-4. Data Export
-==============
-
-✅ Personal data exported:
-   Profile: spotify_data_20241220_143022.json
-   Playlists: spotify_data_20241220_143023.json
-   Saved Tracks: tracks_20241220_143024.csv
-
-🎉 Enhanced example completed successfully!
 ```
 
 ## 🤝 Contributing
