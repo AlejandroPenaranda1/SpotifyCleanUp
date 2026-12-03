@@ -17,6 +17,12 @@ from data_exporter import DataExporter
 
 console = Console()
 
+def get_personal_client() -> SpotifyClient:
+    """Create a client for personal data and log in before any spinner starts"""
+    client = SpotifyClient(use_user_auth=True)
+    client.ensure_logged_in()
+    return client
+
 def display_tracks_table(tracks, title="Tracks"):
     """Display tracks in a formatted table"""
     table = Table(title=title, show_header=True, header_style="bold magenta")
@@ -249,20 +255,19 @@ def get_recommendations(artist, track, limit, export):
 def my_profile(export):
     """Get your Spotify profile information"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Getting your profile...", total=None)
             
-            client = SpotifyClient(use_user_auth=True)  # Use user authentication
             profile = client.get_current_user_profile()
             
             progress.update(task, description="Displaying results...")
         
         console.print(Panel(
-            f"[bold cyan]{profile['display_name']}[/bold cyan]\n"
-            f"Email: {profile.get('email', 'N/A')}\n"
-            f"Country: {profile.get('country', 'N/A')}\n"
-            f"Followers: {profile.get('followers', {}).get('total', 0):,}\n"
-            f"Product: {profile.get('product', 'N/A')}",
+            f"[bold cyan]{profile.get('display_name') or profile.get('id', 'N/A')}[/bold cyan]\n"
+            f"User ID: {profile.get('id', 'N/A')}\n"
+            f"URI: {profile.get('uri', 'N/A')}",
             title="Your Spotify Profile"
         ))
         
@@ -280,10 +285,11 @@ def my_profile(export):
 def my_playlists(limit, export):
     """Get your Spotify playlists"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Getting your playlists...", total=None)
             
-            client = SpotifyClient(use_user_auth=True)  # Use user authentication
             playlists = client.get_user_playlists(limit)
             
             progress.update(task, description="Displaying results...")
@@ -308,10 +314,11 @@ def my_playlists(limit, export):
 def my_saved_tracks(limit, export):
     """Get your saved tracks"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Getting your saved tracks...", total=None)
             
-            client = SpotifyClient(use_user_auth=True)  # Use user authentication
             tracks = client.get_user_saved_tracks(limit)
             
             progress.update(task, description="Displaying results...")
@@ -339,10 +346,11 @@ def my_saved_tracks(limit, export):
 def my_top_tracks(limit, time_range, export):
     """Get your top tracks"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Getting your top tracks...", total=None)
             
-            client = SpotifyClient(use_user_auth=True)  # Use user authentication
             tracks = client.get_user_top_tracks(limit, time_range)
             
             progress.update(task, description="Displaying results...")
@@ -374,10 +382,11 @@ def my_top_tracks(limit, time_range, export):
 def create_playlist(name, description, public):
     """Create a new playlist"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Creating playlist...", total=None)
             
-            client = SpotifyClient(use_user_auth=True)  # Use user authentication
             playlist = client.create_playlist(name, description, public)
             
             progress.update(task, description="Playlist created!")
@@ -404,10 +413,11 @@ def add_to_playlist(playlist_id, track_uris):
         # Parse track URIs
         uris = [uri.strip() for uri in track_uris.split(',')]
         
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Adding tracks to playlist...", total=None)
             
-            client = SpotifyClient(use_user_auth=True)  # Use user authentication
             result = client.add_tracks_to_playlist(playlist_id, uris)
             
             progress.update(task, description="Tracks added!")
@@ -426,10 +436,10 @@ def add_to_playlist(playlist_id, track_uris):
 def create_decade_playlists(decade):
     """Create playlists for each year in a decade from your liked songs"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Creating decade playlists...", total=None)
-            
-            client = SpotifyClient(use_user_auth=True)
             
             start_year = decade
             end_year = decade + 9
@@ -470,10 +480,10 @@ def create_decade_playlists(decade):
 def create_year_range_playlist(start_year, end_year, name, include_classical):
     """Create a playlist with liked songs from a specific year range"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Creating year range playlist...", total=None)
-            
-            client = SpotifyClient(use_user_auth=True)
             
             result = client.create_year_range_playlist(
                 start_year=start_year,
@@ -498,10 +508,10 @@ def create_year_range_playlist(start_year, end_year, name, include_classical):
 def create_classical_playlist(name):
     """Create a playlist with all your classical music"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Creating classical playlist...", total=None)
-            
-            client = SpotifyClient(use_user_auth=True)
             
             result = client.create_classical_playlist(playlist_name=name)
             
@@ -520,10 +530,10 @@ def create_classical_playlist(name):
 def analyze_saved_tracks(include_classical):
     """Analyze your saved tracks and show distribution by year"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Analyzing saved tracks...", total=None)
-            
-            client = SpotifyClient(use_user_auth=True)
             
             tracks_by_year = client.analyze_saved_tracks_by_year(exclude_classical=not include_classical)
             
@@ -582,10 +592,10 @@ def analyze_saved_tracks(include_classical):
 def debug_classical(track, artist):
     """Debug why a track is being classified as classical music"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Debugging classical detection...", total=None)
-            
-            client = SpotifyClient(use_user_auth=True)
             
             result = client.debug_classical_detection(track, artist)
             
@@ -618,10 +628,10 @@ def debug_classical(track, artist):
 def debug_classical_playlist():
     """Debug the classical playlist and show all tracks being classified as classical"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Analyzing classical playlist...", total=None)
-            
-            client = SpotifyClient(use_user_auth=True)
             
             result = client.analyze_classical_playlist_debug()
             
@@ -662,10 +672,10 @@ def debug_classical_playlist():
 def decade_breakdown():
     """Show comprehensive decade breakdown with classical music separated"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Analyzing decades...", total=None)
-            
-            client = SpotifyClient(use_user_auth=True)
             
             result = client.get_comprehensive_decade_breakdown()
             
@@ -795,7 +805,7 @@ def interactive():
                     personal_client = SpotifyClient(use_user_auth=True)
                 profile = personal_client.get_current_user_profile()
                 console.print(f"[green]Profile: {profile['display_name']}[/green]")
-                console.print(f"Email: {profile.get('email', 'N/A')}")
+                console.print(f"User ID: {profile.get('id', 'N/A')}")
             
             elif command.lower() == 'playlists':
                 if not personal_client:
@@ -839,10 +849,10 @@ def interactive():
 def debug_saved_track(track):
     """Debug a specific track from your saved songs"""
     try:
+        client = get_personal_client()
+
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
             task = progress.add_task("Debugging saved track...", total=None)
-            
-            client = SpotifyClient(use_user_auth=True)
             
             result = client.debug_saved_track(track)
             

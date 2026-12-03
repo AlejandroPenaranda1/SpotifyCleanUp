@@ -48,7 +48,7 @@ A comprehensive Python application for exploring Spotify's Web API with **person
    - Go to [Spotify Developer Dashboard](https://developer.spotify.com/dashboard)
    - Create a new application
    - Get your `CLIENT_ID` and `CLIENT_SECRET`
-   - **For personal data**: Add `http://localhost:8888/callback` to Redirect URIs
+   - **For personal data**: Add `http://127.0.0.1:8888/callback` to Redirect URIs
 
 2. **Python 3.8+**: Make sure you have Python installed
 
@@ -69,7 +69,7 @@ A comprehensive Python application for exploring Spotify's Web API with **person
    ```bash
    CLIENT_ID=your_spotify_client_id_here
    CLIENT_SECRET=your_spotify_client_secret_here
-   REDIRECT_URI=http://localhost:8888/callback
+   REDIRECT_URI=http://127.0.0.1:8888/callback
    ```
 
 ## 📖 Usage

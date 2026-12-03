@@ -1,17 +1,23 @@
 """
 Enhanced Spotify API Client
 Handles authentication and provides methods for interacting with Spotify Web API
-Supports both Client Credentials Flow (public data) and Authorization Code Flow (personal data)
+Supports both Client Credentials Flow (public data) and Authorization Code Flow
+with PKCE (personal data)
 """
 
 import os
 import base64
+import hashlib
+import html
 import json
+import queue
+import secrets
+import socket
 import time
 import webbrowser
 import threading
-import socket
-from typing import Optional, Dict, List, Any
+from pathlib import Path
+from typing import Optional, Dict, List, Any, Tuple
 from requests import post, get, RequestException
 from dotenv import load_dotenv
 from urllib.parse import urlencode, parse_qs, urlparse
@@ -19,297 +25,379 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 
 load_dotenv()
 
+TOKEN_URL = "https://accounts.spotify.com/api/token"
+AUTHORIZE_URL = "https://accounts.spotify.com/authorize"
+
+# Spotify only accepts loopback IP literals for plain-http redirect URIs
+# ("localhost" is rejected since 2025). This must match the dashboard exactly.
+DEFAULT_REDIRECT_URI = "http://127.0.0.1:8888/callback"
+
+TOKEN_PATH = Path.home() / ".config" / "spotify-cleanup" / "tokens.json"
+
+LOGIN_TIMEOUT_SECONDS = 300
+
+SCOPES = [
+    "user-read-private",
+    "playlist-read-private",
+    "playlist-read-collaborative",
+    "playlist-modify-public",
+    "playlist-modify-private",
+    "user-library-read",
+    "user-library-modify",
+    "user-top-read",
+    "user-read-recently-played",
+]
+
+
+class SpotifyAuthError(Exception):
+    """Raised when logging in to Spotify fails"""
+
+
+def _env(name: str, default: Optional[str] = None) -> Optional[str]:
+    """Read an environment variable, ignoring surrounding whitespace"""
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    return value.strip()
+
+
+def _pkce_pair() -> Tuple[str, str]:
+    """Create a PKCE code verifier and its S256 code challenge"""
+    verifier = secrets.token_urlsafe(64)  # 86 chars, within the 43-128 allowed
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    return verifier, challenge
+
+
 class SpotifyCallbackHandler(BaseHTTPRequestHandler):
-    """HTTP request handler for Spotify OAuth callback"""
-    
-    def __init__(self, *args, auth_code_queue=None, **kwargs):
-        self.auth_code_queue = auth_code_queue
-        super().__init__(*args, **kwargs)
-    
+    """HTTP request handler for the Spotify OAuth callback.
+
+    Reads its settings from the server object: callback_path, expected_state
+    and result_queue. Puts ("code", code) or ("error", message) on the queue.
+    """
+
+    def _respond(self, status: int, title: str, color: str, body: str):
+        self.send_response(status)
+        self.send_header("Content-type", "text/html; charset=utf-8")
+        self.end_headers()
+        page = f"""
+            <html>
+            <head><title>{title}</title></head>
+            <body style="font-family: Arial, sans-serif; text-align: center; padding: 50px;">
+                <h1 style="color: {color};">{title}</h1>
+                {body}
+            </body>
+            </html>
+            """
+        self.wfile.write(page.encode("utf-8"))
+
     def do_GET(self):
         """Handle GET request from Spotify OAuth callback"""
-        # Parse the query parameters
         parsed_url = urlparse(self.path)
+
+        # Only the callback path counts; ignore e.g. /favicon.ico
+        if parsed_url.path != self.server.callback_path:
+            self.send_response(404)
+            self.end_headers()
+            return
+
         query_params = parse_qs(parsed_url.query)
-        
-        # Extract the authorization code
-        auth_code = query_params.get('code', [None])[0]
-        error = query_params.get('error', [None])[0]
-        
-        if auth_code:
-            # Send success response
-            self.send_response(200)
-            self.send_header('Content-type', 'text/html')
-            self.end_headers()
-            
-            success_html = """
-            <html>
-            <head><title>Spotify Authentication Success</title></head>
-            <body style="font-family: Arial, sans-serif; text-align: center; padding: 50px;">
-                <h1 style="color: #1DB954;">✅ Authentication Successful!</h1>
-                <p>You can close this window now.</p>
-                <p style="color: #666;">The application will continue automatically.</p>
-            </body>
-            </html>
-            """
-            self.wfile.write(success_html.encode())
-            
-            # Put the auth code in the queue
-            if self.auth_code_queue:
-                self.auth_code_queue.put(auth_code)
+        auth_code = query_params.get("code", [None])[0]
+        error = query_params.get("error", [None])[0]
+        state = query_params.get("state", [None])[0]
+
+        if state != self.server.expected_state:
+            message = "State mismatch: this response did not come from the login you started"
+        elif auth_code:
+            self._respond(
+                200, "✅ Authentication Successful!", "#1DB954",
+                "<p>You can close this window now.</p>"
+                '<p style="color: #666;">The application will continue automatically.</p>',
+            )
+            self.server.result_queue.put(("code", auth_code))
+            return
         else:
-            # Send error response
-            self.send_response(400)
-            self.send_header('Content-type', 'text/html')
-            self.end_headers()
-            
-            error_html = f"""
-            <html>
-            <head><title>Spotify Authentication Error</title></head>
-            <body style="font-family: Arial, sans-serif; text-align: center; padding: 50px;">
-                <h1 style="color: #FF0000;">❌ Authentication Failed</h1>
-                <p>Error: {error}</p>
-                <p>Please try again.</p>
-            </body>
-            </html>
-            """
-            self.wfile.write(error_html.encode())
-    
+            message = error or "No authorization code received"
+
+        self._respond(
+            400, "❌ Authentication Failed", "#FF0000",
+            f"<p>Error: {html.escape(message)}</p><p>Please try again.</p>",
+        )
+        self.server.result_queue.put(("error", message))
+
     def log_message(self, format, *args):
         """Suppress log messages"""
         pass
 
+
+class _IPv6HTTPServer(HTTPServer):
+    address_family = socket.AF_INET6
+
+
 class SpotifyClient:
     """Enhanced client for interacting with Spotify Web API with user authentication"""
-    
+
     def __init__(self, use_user_auth: bool = False):
-        self.client_id = os.getenv("CLIENT_ID")
-        self.client_secret = os.getenv("CLIENT_SECRET")
-        self.redirect_uri = os.getenv("REDIRECT_URI", "http://localhost:8888/callback")
+        self.client_id = _env("CLIENT_ID")
+        self.client_secret = _env("CLIENT_SECRET")
+        self.redirect_uri = _env("REDIRECT_URI", DEFAULT_REDIRECT_URI)
         self.access_token = None
         self.refresh_token = None
         self.token_expires_at = 0
         self.use_user_auth = use_user_auth
-        
-        if not self.client_id or not self.client_secret:
-            raise ValueError("CLIENT_ID and CLIENT_SECRET must be set in .env file")
-    
+
+        if not self.client_id:
+            raise ValueError("CLIENT_ID must be set in .env file")
+        # The user login uses PKCE and needs no secret; public-data mode does.
+        if not use_user_auth and not self.client_secret:
+            raise ValueError("CLIENT_SECRET must be set in .env file")
+
     def _get_client_credentials_token(self) -> str:
         """Get access token using client credentials flow (for public data)"""
         if self.access_token and time.time() < self.token_expires_at:
             return self.access_token
-            
-        auth_string = f"{self.client_id}:{self.client_secret}"
-        auth_bytes = auth_string.encode("utf-8")
-        auth_base64 = str(base64.b64encode(auth_bytes), "utf-8")
 
-        url = "https://accounts.spotify.com/api/token"
+        auth_string = f"{self.client_id}:{self.client_secret}"
+        auth_base64 = base64.b64encode(auth_string.encode("utf-8")).decode("utf-8")
+
         headers = {
             "Authorization": f"Basic {auth_base64}",
             "Content-Type": "application/x-www-form-urlencoded"
         }
         data = {"grant_type": "client_credentials"}
-        
+
         try:
-            result = post(url, headers=headers, data=data)
+            result = post(TOKEN_URL, headers=headers, data=data)
             result.raise_for_status()
-            json_result = json.loads(result.content)
-            
+            json_result = result.json()
+
             self.access_token = json_result["access_token"]
             self.token_expires_at = time.time() + json_result["expires_in"] - 60
-            
+
             return self.access_token
         except RequestException as e:
             raise Exception(f"Failed to get access token: {e}")
-    
+
     def _get_user_auth_token(self) -> str:
         """Get access token using authorization code flow (for personal data)"""
         if self.access_token and time.time() < self.token_expires_at:
             return self.access_token
-        
+
         # If we have a refresh token, try to refresh
         if self.refresh_token:
             return self._refresh_access_token()
-        
+
         # Otherwise, we need to authenticate the user
         return self._authenticate_user()
-    
-    def _start_callback_server(self):
-        """Start a local server to handle the OAuth callback"""
-        import queue
-        
-        # Create a queue to pass the auth code between threads
-        auth_code_queue = queue.Queue()
-        
-        # Find an available port
-        port = 8888
-        while True:
-            try:
-                server = HTTPServer(('localhost', port), 
-                                 lambda *args, **kwargs: SpotifyCallbackHandler(*args, auth_code_queue=auth_code_queue, **kwargs))
-                break
-            except OSError:
-                port += 1
-                if port > 8890:  # Try a few ports
-                    raise Exception("No available ports for callback server")
-        
-        # Start server in a separate thread
+
+    def ensure_logged_in(self):
+        """Log in now (opening the browser if needed) so it doesn't happen mid-command"""
+        if self.use_user_auth:
+            self._get_token()
+
+    def _parse_redirect_uri(self) -> Tuple[str, int, str]:
+        """Validate REDIRECT_URI and return (host, port, path)"""
+        parsed = urlparse(self.redirect_uri)
+        host = parsed.hostname or ""
+        fix_hint = (
+            f"Set REDIRECT_URI={DEFAULT_REDIRECT_URI} in .env and register the exact "
+            "same URI in your app's settings on https://developer.spotify.com/dashboard"
+        )
+
+        if host == "localhost":
+            raise SpotifyAuthError(
+                f"REDIRECT_URI is '{self.redirect_uri}', but Spotify no longer accepts "
+                f"'localhost'. {fix_hint}"
+            )
+        if parsed.scheme != "http" or host not in ("127.0.0.1", "::1") or not parsed.port:
+            raise SpotifyAuthError(
+                f"REDIRECT_URI '{self.redirect_uri}' must be a loopback address with a "
+                f"port, like {DEFAULT_REDIRECT_URI}. {fix_hint}"
+            )
+        return host, parsed.port, parsed.path or "/"
+
+    def _start_callback_server(self, expected_state: str):
+        """Start a local server on REDIRECT_URI to receive the OAuth callback"""
+        host, port, path = self._parse_redirect_uri()
+        server_class = _IPv6HTTPServer if ":" in host else HTTPServer
+
+        try:
+            server = server_class((host, port), SpotifyCallbackHandler)
+        except OSError as e:
+            raise SpotifyAuthError(
+                f"Can't listen on {host}:{port} for the Spotify login ({e}). Close "
+                "whatever is using that port, or choose another port and update "
+                "REDIRECT_URI both in .env and in the Spotify dashboard."
+            )
+
+        server.callback_path = path
+        server.expected_state = expected_state
+        server.result_queue = queue.Queue()
+
         server_thread = threading.Thread(target=server.serve_forever, daemon=True)
         server_thread.start()
-        
-        return server, auth_code_queue, port
-    
+
+        return server
+
     def _authenticate_user(self) -> str:
-        """Authenticate user and get access token"""
-        # Start callback server
-        server, auth_code_queue, port = self._start_callback_server()
-        
-        # Update redirect URI to use the actual port
-        redirect_uri = f"http://localhost:{port}/callback"
-        
-        # Step 1: Generate authorization URL
-        auth_url = "https://accounts.spotify.com/authorize"
+        """Log the user in through the browser (Authorization Code with PKCE)"""
+        state = secrets.token_urlsafe(16)
+        code_verifier, code_challenge = _pkce_pair()
+
+        server = self._start_callback_server(state)
+
         params = {
             "client_id": self.client_id,
             "response_type": "code",
-            "redirect_uri": redirect_uri,
-            "scope": " ".join([
-                "user-read-private",
-                "user-read-email",
-                "playlist-read-private",
-                "playlist-read-collaborative",
-                "playlist-modify-public",
-                "playlist-modify-private",
-                "user-library-read",
-                "user-library-modify",
-                "user-top-read",
-                "user-read-recently-played"
-            ])
+            "redirect_uri": self.redirect_uri,
+            "scope": " ".join(SCOPES),
+            "state": state,
+            "code_challenge_method": "S256",
+            "code_challenge": code_challenge,
         }
-        
-        auth_url_with_params = f"{auth_url}?{urlencode(params)}"
-        
-        print(f"\n🔐 Please authenticate with Spotify...")
-        print(f"Opening browser to: {auth_url_with_params}")
-        print("After authorization, you'll be redirected back automatically.")
-        print("Please complete the authentication in your browser.\n")
-        
-        # Open browser for user authentication
+        auth_url_with_params = f"{AUTHORIZE_URL}?{urlencode(params)}"
+
+        print("\n🔐 Please log in to Spotify in your browser...")
+        print("If the browser didn't open, paste this URL into it:")
+        print(f"{auth_url_with_params}\n")
+
         webbrowser.open(auth_url_with_params)
-        
-        # Wait for the authorization code (with timeout)
+
         try:
-            auth_code = auth_code_queue.get(timeout=300)  # 5 minute timeout
-            print("✅ Authentication successful! Processing...")
+            kind, value = server.result_queue.get(timeout=LOGIN_TIMEOUT_SECONDS)
         except queue.Empty:
-            server.shutdown()
-            raise Exception("Authentication timeout. Please try again.")
+            raise SpotifyAuthError("Login timed out after 5 minutes. Please try again.")
         finally:
             server.shutdown()
-        
-        # Step 2: Exchange authorization code for access token
-        return self._exchange_code_for_token(auth_code, redirect_uri)
-    
-    def _exchange_code_for_token(self, auth_code: str, redirect_uri: str = None) -> str:
+            server.server_close()
+
+        if kind == "error":
+            raise SpotifyAuthError(f"Spotify login failed: {value}")
+
+        print("✅ Authentication successful! Processing...")
+        return self._exchange_code_for_token(value, code_verifier)
+
+    def _request_user_token(self, data: Dict[str, str]) -> Dict[str, Any]:
+        """POST to the token endpoint; raise SpotifyAuthError with Spotify's message"""
+        try:
+            result = post(
+                TOKEN_URL,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                data=data,
+            )
+        except RequestException as e:
+            raise SpotifyAuthError(f"Could not reach Spotify: {e}")
+
+        if result.status_code != 200:
+            try:
+                body = result.json()
+                detail = body.get("error_description") or body.get("error") or result.text
+            except ValueError:
+                body, detail = {}, result.text
+            error = SpotifyAuthError(f"Spotify token request failed ({result.status_code}): {detail}")
+            error.status_code = result.status_code
+            error.error_code = body.get("error") if isinstance(body, dict) else None
+            raise error
+
+        return result.json()
+
+    def _exchange_code_for_token(self, auth_code: str, code_verifier: str) -> str:
         """Exchange authorization code for access token"""
-        url = "https://accounts.spotify.com/api/token"
-        headers = {
-            "Content-Type": "application/x-www-form-urlencoded"
-        }
-        
-        # Use the redirect URI from the auth flow if provided
-        if redirect_uri is None:
-            redirect_uri = self.redirect_uri
-            
-        data = {
+        json_result = self._request_user_token({
             "grant_type": "authorization_code",
             "code": auth_code,
-            "redirect_uri": redirect_uri,
+            "redirect_uri": self.redirect_uri,
             "client_id": self.client_id,
-            "client_secret": self.client_secret
-        }
-        
-        try:
-            result = post(url, headers=headers, data=data)
-            result.raise_for_status()
-            json_result = json.loads(result.content)
-            
-            self.access_token = json_result["access_token"]
-            self.refresh_token = json_result.get("refresh_token")
-            self.token_expires_at = time.time() + json_result["expires_in"] - 60
-            
-            # Save tokens to file for future use
-            self._save_tokens()
-            
-            return self.access_token
-        except RequestException as e:
-            raise Exception(f"Failed to exchange code for token: {e}")
-    
+            "code_verifier": code_verifier,
+        })
+
+        self.access_token = json_result["access_token"]
+        self.refresh_token = json_result.get("refresh_token")
+        self.token_expires_at = time.time() + json_result["expires_in"] - 60
+        self._save_tokens()
+
+        return self.access_token
+
     def _refresh_access_token(self) -> str:
-        """Refresh access token using refresh token"""
-        url = "https://accounts.spotify.com/api/token"
-        headers = {
-            "Content-Type": "application/x-www-form-urlencoded"
-        }
-        data = {
-            "grant_type": "refresh_token",
-            "refresh_token": self.refresh_token,
-            "client_id": self.client_id,
-            "client_secret": self.client_secret
-        }
-        
+        """Refresh access token; fall back to a new browser login if Spotify refuses"""
         try:
-            result = post(url, headers=headers, data=data)
-            result.raise_for_status()
-            json_result = json.loads(result.content)
-            
-            self.access_token = json_result["access_token"]
-            self.token_expires_at = time.time() + json_result["expires_in"] - 60
-            
-            # Save tokens to file
-            self._save_tokens()
-            
-            return self.access_token
-        except RequestException as e:
-            raise Exception(f"Failed to refresh access token: {e}")
-    
-    def _save_tokens(self):
-        """Save tokens to file for future use"""
-        if self.refresh_token:
-            tokens = {
-                "access_token": self.access_token,
+            json_result = self._request_user_token({
+                "grant_type": "refresh_token",
                 "refresh_token": self.refresh_token,
-                "expires_at": self.token_expires_at
-            }
-            with open(".spotify_tokens.json", "w") as f:
-                json.dump(tokens, f)
-    
+                "client_id": self.client_id,
+            })
+        except SpotifyAuthError as e:
+            if getattr(e, "status_code", None) in (400, 401):
+                # Revoked or invalid refresh token: forget it and log in again
+                print("🔄 Saved Spotify login is no longer valid, logging in again...")
+                self._clear_tokens()
+                return self._authenticate_user()
+            raise
+
+        self.access_token = json_result["access_token"]
+        # Spotify may rotate the refresh token; keep the new one if given
+        self.refresh_token = json_result.get("refresh_token", self.refresh_token)
+        self.token_expires_at = time.time() + json_result["expires_in"] - 60
+        self._save_tokens()
+
+        return self.access_token
+
+    def _save_tokens(self):
+        """Save tokens to a file only the current user can read"""
+        if not self.refresh_token:
+            return
+        tokens = {
+            "client_id": self.client_id,
+            "access_token": self.access_token,
+            "refresh_token": self.refresh_token,
+            "expires_at": self.token_expires_at,
+        }
+        TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(TOKEN_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(tokens, f)
+        os.chmod(TOKEN_PATH, 0o600)  # in case the file existed with looser permissions
+
     def _load_tokens(self):
-        """Load tokens from file if available"""
+        """Load tokens from file if available and issued for this app"""
         try:
-            with open(".spotify_tokens.json", "r") as f:
+            with open(TOKEN_PATH, "r") as f:
                 tokens = json.load(f)
-                self.access_token = tokens.get("access_token")
-                self.refresh_token = tokens.get("refresh_token")
-                self.token_expires_at = tokens.get("expires_at", 0)
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            return
+
+        if tokens.get("client_id") != self.client_id:
+            return  # tokens belong to a different Spotify app
+
+        self.access_token = tokens.get("access_token")
+        self.refresh_token = tokens.get("refresh_token")
+        self.token_expires_at = tokens.get("expires_at", 0)
+
+    def _clear_tokens(self):
+        """Forget the current tokens and delete the token file"""
+        self.access_token = None
+        self.refresh_token = None
+        self.token_expires_at = 0
+        try:
+            TOKEN_PATH.unlink()
         except FileNotFoundError:
             pass
-    
+
     def _get_token(self) -> str:
         """Get access token based on authentication mode"""
         if self.use_user_auth:
             # Try to load existing tokens first
-            if not self.access_token:
+            if not self.access_token and not self.refresh_token:
                 self._load_tokens()
             return self._get_user_auth_token()
         else:
             return self._get_client_credentials_token()
-    
+
     def _get_auth_header(self) -> Dict[str, str]:
         """Get authorization header with current token"""
         token = self._get_token()
         return {"Authorization": f"Bearer {token}"}
-    
+
     def _make_request(self, url: str, params: Optional[Dict] = None, method: str = "GET", data: Optional[Dict] = None) -> Dict[str, Any]:
         """Make authenticated request to Spotify API"""
         headers = self._get_auth_header()
