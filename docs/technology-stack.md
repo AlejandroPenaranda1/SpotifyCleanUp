@@ -2,7 +2,7 @@
 
 [Project plan](README.md) · [Architecture](architecture.md) · [Decision 0001](decisions/0001-local-application.md)
 
-**Agreed starting point.** Keep the existing Python logic and offer a lightweight local web experience. The table describes target choices for later implementation. For CLI installation, follow the [repository README](../README.md) for the checked-out revision. The [development workflow](development-workflow.md#starting-point) distinguishes the merged CLI from the unreviewed prototype.
+**Agreed starting point.** Keep the existing Python logic and offer a lightweight local web experience. The table describes target choices for later implementation. For CLI installation, follow the [repository README](../README.md) for the checked-out revision. The [development workflow](development-workflow.md#starting-point) identifies the CLI behavior and tests adopted at M1.
 
 | Responsibility | Choice | Reason |
 | --- | --- | --- |

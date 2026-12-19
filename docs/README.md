@@ -1,12 +1,12 @@
 # SpotifyCleanUp project plan
 
-**M0 complete · M1 next · 17 December 2026**
+**M1 complete · M1.5 next · 18 December 2026**
 
-Planning and documentation are complete. M1 has not started.
+The [M1 adoption review](reviews/m1-cli-adoption.md) records the accepted CLI behavior, offline evidence and outstanding live checks. The [M1.5 feasibility review](roadmap.md#m15-feasibility-review) is next.
 
 SpotifyCleanUp helps people keep a music collection organized and refresh their playlists without losing the choices they made by hand. The first release is a personal tool running on a Mac. M6 introduces the local website. M10 is the [first usable personal release](roadmap.md#m10-release-checks). Remote social features depend on the M14.5 deployment decision.
 
-This directory describes the intended product. The [repository README](../README.md) covers the Python CLI. The merged baseline is `a7de217`. A separate local prototype adds previews, playlist backups, restore and availability scanning. Those changes and their tests remain outside M0 and await [M1 review](development-workflow.md#starting-point).
+This directory describes the intended product. The [repository README](../README.md) covers the adopted Python CLI. Its previews, playlist backups, private-copy restoration, availability scans and regression tests form the [starting point for migration](development-workflow.md#starting-point).
 
 ## Start here
 

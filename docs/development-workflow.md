@@ -12,11 +12,11 @@ The existing CLI is the reference for migration. The branch `spotify-2026-api` m
 | `317454e` | The 2026 endpoint migration, batch handling and error reporting |
 | `af68a8c` | Artist lookup caching, classical rules and the original organizer's duplicate prevention |
 
-The merged baseline contains 17 classifier test methods in `tests/test_classifier.py`. A separate, unreviewed local prototype adds CLI previews, backup and restore, an availability scan, reliability changes and playlist tests. Its files, including `playlist_tools.py` and `tests/test_playlists.py`, are outside the M0 documentation change. M1 will compare that prototype with `a7de217` and record which changes to adopt.
+The M0 baseline at `b873495` retained that CLI and its 17 classifier tests. M1 adopted the reviewed CLI changes and regression suite as the migration baseline. Preserve preview behavior, account and destination checks, write reports, availability scans, private exports and verified restoration. See the [adoption record](reviews/m1-cli-adoption.md) and [Python result contracts](../README.md#migrating-python-callers).
 
 ## Feasibility and performance
 
-M1 reviews the CLI and prototype offline. Before major implementation, complete the [M1.5 feasibility review](roadmap.md#m15-feasibility-review) for all nine areas. Record technical evidence and permitted use separately. Carry unresolved questions and fallbacks into the affected milestone. Keep the review date for each Spotify source or response separate from the roadmap revision date. Editing the plan does not refresh the evidence.
+Before major implementation, complete the [M1.5 feasibility review](roadmap.md#m15-feasibility-review) for all nine areas. Record technical evidence and permitted use separately. Carry unresolved questions and fallbacks into the affected milestone. Keep the review date for each Spotify source or response separate from the roadmap revision date. Editing the plan does not refresh the evidence.
 
 From M2 onward, compare affected workflows with the [performance baseline](roadmap.md#performance-from-m2-onward) using the [procedure below](#performance-checks). If a milestone affects no measured workflow, record that explicitly in its verification results.
 
@@ -40,7 +40,7 @@ From M2 onward, compare affected workflows with the [performance baseline](roadm
 | Browser | Connect with a fixture account, select one of two same-name playlists, decline a change, apply a subset and resolve a stale preview. Check keyboard navigation and narrow layouts. |
 | Live | Start with explicitly authorized reads. Use a disposable destination for separately authorized writes, verify privacy and check the resulting playlist in Spotify. |
 
-For offline verification, run `python -m unittest discover -s tests -v` from the repository root in the project environment. On `a7de217` this discovers the classifier tests. A checkout containing the local prototype also discovers its playlist tests. Record which revision and test set produced each result.
+For offline verification, run `python -m unittest discover -s tests -v` and `python -m pip check` from the repository root in the project environment. At M1 closure, discovery ran 179 tests including the original classifier suite. Record the revision, local changes and test set for each run. Keep credentials and network access out of synthetic tests.
 
 Plan pytest, Playwright, Ruff and Pyright checks as the relevant modules arrive. Test runs should be reproducible without a developer's personal library.
 
@@ -54,4 +54,6 @@ Start at M2 with reproducible synthetic libraries of ordinary and large sizes. R
 
 ## Outstanding live checks
 
-The last reported account run showed a private request resulting in a public playlist and a long artist quota block. Confirm the current behavior without assuming the previous quota is still active. The earlier account report left playlist removal, saving and removing Liked Songs, decade and classical writes and interactive login unverified. The newer prototype also needs live validation of availability, backup and restore behavior. Keep the results separate from simulated test evidence.
+Live checks require separate authorization. Start with interactive PKCE login, cancellation, refresh, account continuity and read-only scans. Check artist coverage and quota responses without assuming the previously reported block is still active. Revisit the report of a private request appearing public by comparing the requested visibility, API read-back and Spotify interface before adding anything.
+
+Use disposable destinations for authorized playlist removal, decade and classical updates and backup restoration. Compare supported episode and track order and confirm the original stays intact. Saving and removing Liked Songs requires explicit authorization for those library changes. Record account results separately from offline evidence.
