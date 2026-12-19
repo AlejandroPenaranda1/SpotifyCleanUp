@@ -1,10 +1,10 @@
 # SpotifyCleanUp delivery roadmap
 
-**M0 complete · M1 next · 17 December 2026** · [Project plan](README.md) · [Development workflow](development-workflow.md)
+**M1 complete · M1.5 next · 18 December 2026** · [Project plan](README.md) · [Development workflow](development-workflow.md)
 
-M0 closed after documentation verification. No measured performance workflow changed. The first baseline is due at M2. M1 has not started.
+M0 closed after documentation verification. M1 adopted the CLI after offline review. Neither milestone had a measured performance workflow. The first baseline is due at M2.
 
-**Agreed sequence.** The current CLI and its local prototypes are inputs to M1. M6 introduces the local web interface. M10 delivers the first usable personal application. The checks from M1 onward describe planned work. A proposed option can be deferred without moving the release boundary.
+**Agreed sequence.** M1.5 assesses feasibility before major implementation. M6 introduces the local web interface. M10 delivers the first usable personal application. The checks from M1.5 onward describe planned work. A proposed option can be deferred without moving the release boundary.
 
 ## Phase 1 — Foundation
 
@@ -18,6 +18,12 @@ M0 closed after documentation verification. No measured performance workflow cha
 | M4 | Database and configuration | Migrate permitted settings. Test expiry, disconnect and account isolation. Document what stays in memory, what is deleted and what is never retained. |
 | M5A | [Pending Changes](features/change-management.md) | Dry run and review use the same proposal. Apply only approved rows. Reject stale or ambiguous targets, prevent double submission and verify the result with a fresh read. |
 | M5B | [Independent backup and recovery verification](features/change-management.md#recovery) | Explain unavailable export or recovery options before approval. Test failed backups, partial batches and lost replies. A requested backup failure blocks the write. Preserve missing slots in backups and report skipped entries on restore. Separate confirmed, remaining and uncertain changes. Verify permitted restores as new private copies preserving supported order and repeats. Document unsupported recovery paths. |
+
+## M1 acceptance evidence
+
+The [adoption record](reviews/m1-cli-adoption.md) closes 23 findings against the CLI in `b873495`. All 179 offline tests passed in a clean candidate. Independent simulations checked account and destination changes, visibility, interrupted writes and exit codes, quota stops, private exports, ordered recovery, saved-entry validation, search pagination and limits. All 14 preview variants across seven commands made zero Spotify mutations and created no backups.
+
+Separate authorization is still required to check actual login and refresh, playlist visibility, removal, Liked Songs writes, decade and classical updates, artist quotas, availability, backup and restoration [on an account](development-workflow.md#outstanding-live-checks). M1 leaves policy and retention decisions open.
 
 ## M1.5 feasibility review
 
